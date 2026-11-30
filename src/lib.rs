@@ -159,6 +159,15 @@ mod instrument {
             ns
         }
 
+        /// A batch of `count` relaxed queries since `c`; returns its nanoseconds.
+        #[inline(always)]
+        pub fn relax_batch(&mut self, c: Clock, count: usize) -> u64 {
+            let ns = c.ns();
+            self.relax_ns += ns;
+            self.relaxed += count as u64;
+            ns
+        }
+
         #[inline(always)]
         pub fn queries(&mut self, n: usize) {
             self.queries += n as u64;
@@ -315,6 +324,10 @@ mod instrument {
         pub fn refine_less(&mut self, _c: Clock, _booked: u64) {}
         #[inline(always)]
         pub fn relax(&mut self, _c: Clock) -> u64 {
+            0
+        }
+        #[inline(always)]
+        pub fn relax_batch(&mut self, _c: Clock, _count: usize) -> u64 {
             0
         }
         #[inline(always)]
@@ -561,6 +574,52 @@ fn lb_limit(worst: u32, d: usize) -> u32 {
 /// flight; `ROWS` rows give `ROWS` of them, and the query chunk is loaded
 /// once for all of them. Four was profile-tuned and eight measured worse.
 const ROWS: usize = 4;
+
+/// Build the 129-entry exact `u16` lower-bound LUT for toroidal `L^p` (`0 < p < 1`).
+///
+/// Circular cell distance `c = min(a - b, b - a) mod 256` lies in `0..=128`,
+/// and the true 1-D toroidal gap satisfies `delta >= max(0, c - 1) / 256`.
+/// Flooring `65535 * ((max(0, c - 1) / 256)^p)` yields a sound per-dimension
+/// lower bound in `[0, 65535]` (`lut[0] = lut[1] = 0`).
+fn build_lp_lut(p: f64) -> [u16; 129] {
+    let mut lut = [0u16; 129];
+    for (c, slot) in lut.iter_mut().enumerate().skip(2) {
+        let gap = (c - 1) as f64 / 256.0;
+        let v = (gap.powf(p) * 65535.0).floor();
+        *slot = v.clamp(0.0, 65535.0) as u16;
+    }
+    lut
+}
+
+/// Exact lower bound (scaled by `65535`) on the un-rooted toroidal `L^p` sum
+/// from padded 8-bit codes and `lut`.
+#[inline(always)]
+fn lb_cells_lp(a: &[u8], b: &[u8], d: usize, lut: &[u16; 129]) -> u32 {
+    let mut s = 0u32;
+    for j in 0..d {
+        let c = a[j].wrapping_sub(b[j]).min(b[j].wrapping_sub(a[j]));
+        s += lut[c as usize] as u32;
+    }
+    s
+}
+
+/// Largest [`lb_cells_lp`] a candidate may have and still beat `worst` (f32
+/// un-rooted `L^p` sum bits) at dimension `d`, widened for f32 rounding.
+#[inline(always)]
+fn lb_limit_lp(worst: u32, d: usize) -> u32 {
+    if worst == u32::MAX {
+        return u32::MAX;
+    }
+    let d = d as f64;
+    let bound = (f32::from_bits(worst) as f64 + d * (1.0 / 32768.0))
+        * (1.0 + d * (1.0 / 4194304.0))
+        * 65535.0;
+    if bound >= u32::MAX as f64 {
+        u32::MAX
+    } else {
+        bound.ceil() as u32
+    }
+}
 
 /// Toroidal L1 of one query against `ROWS` consecutive tile rows.
 #[inline(always)]
@@ -811,6 +870,10 @@ const BATCH_MIN: usize = 64;
 /// every copy and the scan scores it once, and at d = 100 a distance costs
 /// more than the stamp dedup it saves. No shape between 32 and 64 was
 /// measured, so the cut sits at the last one that won.
+/// Largest dimension where unfiltered `query_radius` uses the batched join
+/// (above this width, per-query dedup beats scoring duplicates without a
+/// prefilter). When the exact prefilter is active (`self.prefilter()`), the
+/// batched join wins up to [`PREFILTER_MAX_D`].
 const RADIUS_JOIN_MAX_D: usize = 32;
 
 /// A join drops the 8-bit prefilter for the rest of a block once more than
@@ -910,6 +973,8 @@ struct RustLshIndex {
     block: usize,
     /// Metric exponent `p` in `(0, 1]` (default `1.0`).
     p: f64,
+    /// 129-entry `u16` exact lower-bound LUT for `p < 1` prefiltering.
+    lut_lp: [u16; 129],
     s: Vec<i64>,
     u: Vec<f64>,
     pw: Vec<i64>,
@@ -957,10 +1022,17 @@ impl RustLshIndex {
         }
     }
 
-    /// Whether the k-NN join runs behind the 8-bit prefilter.
+    /// Whether the k-NN / radius joins run behind the 8-bit prefilter.
+    ///
+    /// `p == 1.0` uses the AVX2 `vpsadbw` byte lower bound (2 ns/pair).
+    /// Arbitrary `p` outside the hardware `vsqrtps` fast paths (`0.25, 0.5, 0.75`)
+    /// uses the 129-entry `u16` LUT bound (7.7x-9.7x faster than scalar `powf`).
+    /// For `p in {0.25, 0.5, 0.75}`, AVX2 `vsqrtps` is already faster than a
+    /// scalar LUT gather, so those stay unfiltered.
     #[inline]
     fn prefilter(&self) -> bool {
-        self.p == 1.0 && (PREFILTER_MIN_D..=PREFILTER_MAX_D).contains(&self.d)
+        let uses_prefilter = self.p == 1.0 || (self.p != 0.25 && self.p != 0.5 && self.p != 0.75);
+        uses_prefilter && (PREFILTER_MIN_D..=PREFILTER_MAX_D).contains(&self.d)
     }
 
     #[inline]
@@ -1530,6 +1602,57 @@ impl RustLshIndex {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn score_tile_lp_pruned(
+        &self,
+        group: &[(i64, u32)],
+        tile: &[f32],
+        tile8: &[u8],
+        tids: &[i64],
+        q32: &[f32],
+        q8: &[u8],
+        exq: &[i64],
+        heaps: &mut [(u32, i64)],
+        hlen: &mut [u32],
+        k: usize,
+    ) -> (usize, usize) {
+        let d = self.d;
+        let d8 = stride8(d);
+        let nt = tids.len();
+        let p32 = self.p as f32;
+        let lut = &self.lut_lp;
+        let (mut applied, mut passed) = (0usize, 0usize);
+        for &(_, slot) in group {
+            let si = slot as usize;
+            let qrow = &q32[si * d..(si + 1) * d];
+            let qcode = &q8[si * d8..(si + 1) * d8];
+            let h = &mut heaps[si * k..(si + 1) * k];
+            let mut len = hlen[si] as usize;
+            let ex = exq[si];
+            let mut worst = if len == k { h[0] } else { WORST };
+            let mut limit = lb_limit_lp(worst.0, d);
+            for i in 0..nt {
+                if limit != u32::MAX {
+                    applied += 1;
+                    if lb_cells_lp(qcode, &tile8[i * d8..(i + 1) * d8], d, lut) > limit {
+                        continue;
+                    }
+                    passed += 1;
+                }
+                let bits = dist_lp_32(qrow, &tile[i * d..(i + 1) * d], p32).to_bits();
+                let id = tids[i];
+                if hless((bits, id), worst) && id != ex {
+                    heap_offer(h, &mut len, bits, id);
+                    worst = if len == k { h[0] } else { WORST };
+                    limit = lb_limit_lp(worst.0, d);
+                }
+            }
+            hlen[si] = len as u32;
+        }
+        (applied, passed)
+    }
+
     /// [`Self::score_tile`] behind the exact 8-bit prefilter ([`lb_cells`]).
     ///
     /// Only used from [`PREFILTER_MIN_D`]: below it the float32 kernel is
@@ -1811,6 +1934,9 @@ impl RustLshIndex {
         }
         let n = chunk.len();
         let (tl, t8, ti) = (&tile[..n * d], &tile8[..n * d8], &tids[..n]);
+        if self.p != 1.0 {
+            return self.score_tile_lp_pruned(group, tl, t8, ti, q32, q8, exq, heaps, hlen, k);
+        }
         match d {
             24 => self.score_tile_pruned::<24>(group, tl, t8, ti, q32, q8, exq, heaps, hlen, k),
             _ => self.score_tile_pruned::<0>(group, tl, t8, ti, q32, q8, exq, heaps, hlen, k),
@@ -1952,7 +2078,50 @@ impl RustLshIndex {
         }
         let n = chunk.len();
         let (tl, t8, ti) = (&tile[..n * d], &tile8[..n * d8], &tids[..n]);
+        if self.p != 1.0 {
+            return self
+                .score_tile_radius_lp_pruned(group, tl, t8, ti, q32, q8, exq, rhits, r32, limit);
+        }
         self.score_tile_radius_pruned(group, tl, t8, ti, q32, q8, exq, rhits, r32, limit)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    #[inline]
+    fn score_tile_radius_lp_pruned(
+        &self,
+        group: &[(i64, u32)],
+        tile: &[f32],
+        tile8: &[u8],
+        tids: &[i64],
+        q32: &[f32],
+        q8: &[u8],
+        exq: &[i64],
+        rhits: &mut [Vec<u64>],
+        r32: f32,
+        limit: u32,
+    ) -> usize {
+        let d = self.d;
+        let d8 = stride8(d);
+        let p32 = self.p as f32;
+        let lut = &self.lut_lp;
+        let mut scored = 0;
+        for &(_, slot) in group {
+            let si = slot as usize;
+            let qrow = &q32[si * d..(si + 1) * d];
+            let qcode = &q8[si * d8..(si + 1) * d8];
+            let (ex, hits) = (exq[si], &mut rhits[si]);
+            for (i, &id) in tids.iter().enumerate() {
+                if lb_cells_lp(qcode, &tile8[i * d8..(i + 1) * d8], d, lut) > limit {
+                    continue;
+                }
+                scored += 1;
+                let dd = dist_lp_32(qrow, &tile[i * d..(i + 1) * d], p32);
+                if dd <= r32 && id != ex {
+                    push_hit(hits, pack_hit(dd.to_bits(), id));
+                }
+            }
+        }
+        scored
     }
 
     /// One block of the batched radius join: [`Self::query_block`] with a
@@ -2001,7 +2170,11 @@ impl RustLshIndex {
         for i in 0..nq {
             ws.exq[i] = ex.map_or(-1, |e| e[i]);
         }
-        let limit = lb_limit(r32.to_bits(), d);
+        let limit = if self.p == 1.0 {
+            lb_limit(r32.to_bits(), d)
+        } else {
+            lb_limit_lp(r32.to_bits(), d)
+        };
         let (mut survived, mut tested) = (0usize, 0usize);
 
         let (mut pairs, mut loads) = (Count::new(), Count::new());
@@ -2242,6 +2415,193 @@ impl RustLshIndex {
         self.refine_topk(ws, top, ex);
     }
 
+    /// Batched prefix relaxation for all under-filled queries in a block (`S4`).
+    ///
+    /// Computes each under-filled query's exact relaxation level (identical to
+    /// [`Self::relax_query`]), resets its heap, and groups queries that share a
+    /// `(level, prefix)` range so each bucket range is loaded once into a tile
+    /// and scored across all queries in the group behind the exact prefilter.
+    #[allow(clippy::too_many_arguments)]
+    fn relax_block(
+        &self,
+        ws: &mut BWs,
+        q: &[f64],
+        underfull: &[usize],
+        k: usize,
+        tally: &mut Tally,
+    ) -> u64 {
+        let tr = Clock::start();
+        let (d, ns, nc) = (self.d, self.n_static, self.n_cand());
+        let prefilter = self.prefilter() && underfull.len() >= BATCH_MIN;
+        let d8 = if prefilter { stride8(d) } else { 0 };
+        if prefilter && ws.q8.is_empty() {
+            let nq = ws.hlen.len();
+            ws.q8.resize(nq * d8, 0);
+            ws.tile8.resize(TILE * d8, 0);
+            for i in 0..nq {
+                for j in 0..d {
+                    ws.q8[i * d8 + j] = code8(ws.q32[i * d + j]);
+                }
+            }
+        }
+        let need = 4 * k;
+        let mut bases = vec![0i64; underfull.len() * self.l];
+        let mut levels = vec![self.kdim; underfull.len()];
+        for (ui, &si) in underfull.iter().enumerate() {
+            let x = &q[si * d..(si + 1) * d];
+            let base = &mut bases[ui * self.l..(ui + 1) * self.l];
+            for t in 0..self.l {
+                base[t] = self.query_codes(x, t, &mut ws.codes, &mut ws.frac);
+            }
+            for lev in 1..self.kdim {
+                let width = self.pw[lev];
+                let mut cnt = 0usize;
+                for (t, &bt) in base.iter().enumerate() {
+                    cnt += self.range_count(t, bt / width * width, width);
+                }
+                if cnt >= need {
+                    levels[ui] = lev;
+                    break;
+                }
+            }
+            ws.hlen[si] = 0;
+        }
+
+        let BWs {
+            q32,
+            q8,
+            exq,
+            probe,
+            gids,
+            tile,
+            tile8,
+            tids,
+            heaps,
+            hlen,
+            ..
+        } = ws;
+
+        // 1. Queries with level < kdim: process by (level, table) grouped by prefix key.
+        for lev in 1..self.kdim {
+            let width = self.pw[lev];
+            if !levels.contains(&lev) {
+                continue;
+            }
+            for t in 0..self.l {
+                probe.clear();
+                for (ui, &si) in underfull.iter().enumerate() {
+                    if levels[ui] == lev {
+                        let pref = bases[ui * self.l + t] / width * width;
+                        probe.push((pref, si as u32));
+                    }
+                }
+                probe.sort_unstable();
+                let (sk_s, sid_s) = (
+                    &self.skeys_s[t * ns..(t + 1) * ns],
+                    &self.sids_s[t * ns..(t + 1) * ns],
+                );
+                let (sk_c, sid_c) = if nc > 0 {
+                    self.cand_tier(t)
+                } else {
+                    (&[][..], &[][..])
+                };
+                let mut gs = 0usize;
+                while gs < probe.len() {
+                    let pref = probe[gs].0;
+                    let mut ge = gs + 1;
+                    while ge < probe.len() && probe[ge].0 == pref {
+                        ge += 1;
+                    }
+                    let group = &probe[gs..ge];
+                    gs = ge;
+                    gids.clear();
+                    if ns > 0 {
+                        let lo = lower_bound(sk_s, pref);
+                        let hi = lower_bound(sk_s, pref + width);
+                        gids.extend_from_slice(&sid_s[lo..hi]);
+                    }
+                    if nc > 0 {
+                        let lo = lower_bound(sk_c, pref);
+                        let hi = lower_bound(sk_c, pref + width);
+                        gids.extend_from_slice(&sid_c[lo..hi]);
+                    }
+                    if gids.is_empty() {
+                        continue;
+                    }
+                    for chunk in gids.chunks(TILE) {
+                        if prefilter {
+                            self.score_chunk_pruned(
+                                group, chunk, tile, tile8, tids, q32, q8, exq, heaps, hlen, k,
+                            );
+                        } else {
+                            for (j, &id) in chunk.iter().enumerate() {
+                                let base = id as usize * d;
+                                tile[j * d..(j + 1) * d]
+                                    .copy_from_slice(&self.pts32[base..base + d]);
+                                tids[j] = id;
+                            }
+                            let n = chunk.len();
+                            self.score_tile::<0>(
+                                group,
+                                &tile[..n * d],
+                                &tids[..n],
+                                q32,
+                                exq,
+                                heaps,
+                                hlen,
+                                k,
+                            );
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Queries that reached level == kdim: single exhaustive pass over table 0.
+        probe.clear();
+        for (ui, &si) in underfull.iter().enumerate() {
+            if levels[ui] == self.kdim {
+                probe.push((0, si as u32));
+            }
+        }
+        if !probe.is_empty() {
+            gids.clear();
+            if ns > 0 {
+                gids.extend_from_slice(&self.sids_s[..ns]);
+            }
+            if nc > 0 {
+                let (_, sid_c) = self.cand_tier(0);
+                gids.extend_from_slice(sid_c);
+            }
+            for chunk in gids.chunks(TILE) {
+                if prefilter {
+                    self.score_chunk_pruned(
+                        probe, chunk, tile, tile8, tids, q32, q8, exq, heaps, hlen, k,
+                    );
+                } else {
+                    for (j, &id) in chunk.iter().enumerate() {
+                        let base = id as usize * d;
+                        tile[j * d..(j + 1) * d].copy_from_slice(&self.pts32[base..base + d]);
+                        tids[j] = id;
+                    }
+                    let n = chunk.len();
+                    self.score_tile::<0>(
+                        probe,
+                        &tile[..n * d],
+                        &tids[..n],
+                        q32,
+                        exq,
+                        heaps,
+                        hlen,
+                        k,
+                    );
+                }
+            }
+        }
+
+        tally.relax_batch(tr, underfull.len())
+    }
+
     /// k-NN over blocks of queries: the batched, bucket-centric join.
     ///
     /// Parallel over blocks, so each worker owns its block's heaps
@@ -2280,21 +2640,20 @@ impl RustLshIndex {
                     );
                     let t1 = Clock::start();
                     let mut relax_ns = 0u64;
-                    for i in 0..nq {
-                        let len = bws.hlen[i] as usize;
-                        let (row_idx, row_dst) =
-                            (&mut oi[i * k..(i + 1) * k], &mut od[i * k..(i + 1) * k]);
-                        if len < kk {
-                            let x = &q[(q0 + i) * d..(q0 + i + 1) * d];
-                            let w = ws.get_or_insert_with(|| Ws::new(self.n_points, d, self.kdim));
-                            for j in 0..d {
-                                w.q32[j] = x[j] as f32;
-                            }
-                            let tr = Clock::start();
-                            self.relax_query(w, top, x, k, bws.exq[i]);
-                            relax_ns += tally.relax(tr);
-                            top.emit(row_idx, row_dst, self.p);
-                        } else {
+                    let underfull: Vec<usize> =
+                        (0..nq).filter(|&i| (bws.hlen[i] as usize) < kk).collect();
+                    if underfull.len() >= 4 {
+                        relax_ns = self.relax_block(
+                            bws,
+                            &q[q0 * d..(q0 + nq) * d],
+                            &underfull,
+                            k,
+                            &mut tally,
+                        );
+                        for i in 0..nq {
+                            let len = bws.hlen[i] as usize;
+                            let (row_idx, row_dst) =
+                                (&mut oi[i * k..(i + 1) * k], &mut od[i * k..(i + 1) * k]);
                             heap_emit(
                                 &mut bws.heaps[i * k..(i + 1) * k],
                                 len,
@@ -2302,6 +2661,32 @@ impl RustLshIndex {
                                 row_dst,
                                 self.p,
                             );
+                        }
+                    } else {
+                        for i in 0..nq {
+                            let len = bws.hlen[i] as usize;
+                            let (row_idx, row_dst) =
+                                (&mut oi[i * k..(i + 1) * k], &mut od[i * k..(i + 1) * k]);
+                            if len < kk {
+                                let x = &q[(q0 + i) * d..(q0 + i + 1) * d];
+                                let w =
+                                    ws.get_or_insert_with(|| Ws::new(self.n_points, d, self.kdim));
+                                for j in 0..d {
+                                    w.q32[j] = x[j] as f32;
+                                }
+                                let tr = Clock::start();
+                                self.relax_query(w, top, x, k, bws.exq[i]);
+                                relax_ns += tally.relax(tr);
+                                top.emit(row_idx, row_dst, self.p);
+                            } else {
+                                heap_emit(
+                                    &mut bws.heaps[i * k..(i + 1) * k],
+                                    len,
+                                    row_idx,
+                                    row_dst,
+                                    self.p,
+                                );
+                            }
                         }
                     }
                     // Emitting the heaps is refinement; relaxation is booked
@@ -2421,6 +2806,11 @@ impl RustLshIndex {
             probes,
             block,
             p,
+            lut_lp: if p == 1.0 {
+                [0u16; 129]
+            } else {
+                build_lp_lut(p)
+            },
             s: s.as_slice()?.to_vec(),
             u: u.as_slice()?.to_vec(),
             pw,
@@ -2683,8 +3073,13 @@ impl RustLshIndex {
             // 1.21x at d = 32). A radius hit list costs more than a k-NN heap
             // slot, so the join needs more reuse before it pays. block == 1
             // asks for the scan; above RADIUS_JOIN_MAX_D the scan always wins.
+            let radius_join_max_d = if self.prefilter() {
+                PREFILTER_MAX_D
+            } else {
+                RADIUS_JOIN_MAX_D
+            };
             if self.block != 1
-                && d <= RADIUS_JOIN_MAX_D
+                && d <= radius_join_max_d
                 && self.block_size(m) >= BATCH_MIN
                 && self.n_points <= u32::MAX as usize
             {
@@ -2962,6 +3357,9 @@ fn l1_64_dyn(a: &[f64], b: &[f64], d: usize) -> f64 {
         8 => l1_64::<8>(a, b, d),
         16 => l1_64::<16>(a, b, d),
         24 => l1_64::<24>(a, b, d),
+        32 => l1_64::<32>(a, b, d),
+        48 => l1_64::<48>(a, b, d),
+        64 => l1_64::<64>(a, b, d),
         _ => l1_64::<0>(a, b, d),
     }
 }
@@ -3256,15 +3654,30 @@ fn brute_radius<'py>(
                 let q = &qs[qi * d..(qi + 1) * d];
                 let exq = ex.as_ref().map_or(-1, |e| e[qi]);
                 let mut hits: Vec<(u64, i64)> = Vec::new();
-                for id in 0..n {
-                    if id as i64 == exq {
-                        continue;
+                let mut id = 0usize;
+                while id + 4 <= n {
+                    let d0 = lp_64_dyn(q, &pts[id * d..(id + 1) * d], d, p);
+                    let d1 = lp_64_dyn(q, &pts[(id + 1) * d..(id + 2) * d], d, p);
+                    let d2 = lp_64_dyn(q, &pts[(id + 2) * d..(id + 3) * d], d, p);
+                    let d3 = lp_64_dyn(q, &pts[(id + 3) * d..(id + 4) * d], d, p);
+                    let ds = [d0, d1, d2, d3];
+                    for (r, &dd) in ds.iter().enumerate() {
+                        let pid = (id + r) as i64;
+                        if dd <= thr && pid != exq {
+                            hits.push((dd.to_bits(), pid));
+                        }
                     }
-                    let pt = &pts[id * d..(id + 1) * d];
-                    let dd = lp_64_dyn(q, pt, d, p);
-                    if dd <= thr {
-                        hits.push((dd.to_bits(), id as i64));
+                    id += 4;
+                }
+                while id < n {
+                    if id as i64 != exq {
+                        let pt = &pts[id * d..(id + 1) * d];
+                        let dd = lp_64_dyn(q, pt, d, p);
+                        if dd <= thr {
+                            hits.push((dd.to_bits(), id as i64));
+                        }
                     }
+                    id += 1;
                 }
                 hits.sort_unstable();
                 hits
@@ -3470,6 +3883,46 @@ fn weighted_directions<'py>(
     swapped.into_pyarray(py).reshape([nw, m, d])
 }
 
+/// Parallel no-heap un-rooted toroidal `L^p` sum matrix: `out[i, j] = sum_k delta(q[i,k], pts[j,k])^p`.
+///
+/// Mirrors `torann.brute.pairwise_lp` (un-rooted sum, rank-equivalent to `L^p`
+/// for all `p > 0`).
+#[pyfunction]
+#[pyo3(signature = (queries, points, p=1.0))]
+fn pairwise_lp<'py>(
+    py: Python<'py>,
+    queries: PyReadonlyArray2<'py, f64>,
+    points: PyReadonlyArray2<'py, f64>,
+    p: f64,
+) -> PyResult<Bound<'py, PyArray2<f64>>> {
+    if !p.is_finite() || p <= 0.0 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "p must be a finite positive float",
+        ));
+    }
+    let (q_shape, p_shape) = (queries.shape(), points.shape());
+    let (m, d) = (q_shape[0], q_shape[1]);
+    let n = p_shape[0];
+    if p_shape[1] != d {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "points must have {d} dimensions, got {}",
+            p_shape[1]
+        )));
+    }
+    let qs = queries.as_slice()?.to_vec();
+    let pts = points.as_slice()?.to_vec();
+    let mut out = vec![0.0f64; m * n];
+    py.detach(|| {
+        out.par_chunks_mut(n).enumerate().for_each(|(qi, row)| {
+            let q = &qs[qi * d..(qi + 1) * d];
+            for (j, cell) in row.iter_mut().enumerate() {
+                *cell = lp_64_dyn(q, &pts[j * d..(j + 1) * d], d, p);
+            }
+        });
+    });
+    PyArray1::from_vec(py, out).reshape([m, n])
+}
+
 #[pymodule]
 #[pyo3(name = "_native")]
 fn torann_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -3478,6 +3931,7 @@ fn torann_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("STATS", instrument::ENABLED)?;
     m.add_function(wrap_pyfunction!(brute_knn, m)?)?;
     m.add_function(wrap_pyfunction!(brute_radius, m)?)?;
+    m.add_function(wrap_pyfunction!(pairwise_lp, m)?)?;
     m.add_function(wrap_pyfunction!(weighted_directions, m)?)?;
     Ok(())
 }
@@ -3739,6 +4193,41 @@ mod tests {
         for p in [0.25f64, 0.5, 0.75, 0.6, 2.0] {
             let expected: f64 = [0.04f64, 0.04, 0.0, 0.5].iter().map(|u| u.powf(p)).sum();
             assert!((lp_64_dyn(&a64, &b64, 4, p) - expected).abs() < 1e-12);
+        }
+    }
+
+    #[test]
+    fn lp_lut_prefilter_is_sound_on_seam_and_grid_walls() {
+        let vals = [
+            0.0f32,
+            1e-7,
+            1.0 / 256.0 - 1e-6,
+            1.0 / 256.0,
+            0.25,
+            0.5 - 1e-6,
+            0.5,
+            0.9999999,
+        ];
+        for p in [0.1f64, 0.25, 0.5, 0.6, 0.75, 0.9] {
+            let lut = build_lp_lut(p);
+            let p32 = p as f32;
+            for d in [17usize, 32, 64] {
+                let mut a = vec![0.0f32; d];
+                let mut b = vec![0.0f32; d];
+                for j in 0..d {
+                    a[j] = vals[(j * 3) % vals.len()];
+                    b[j] = vals[(j * 5 + 1) % vals.len()];
+                }
+                let ca: Vec<u8> = a.iter().map(|&x| code8(x)).collect();
+                let cb: Vec<u8> = b.iter().map(|&x| code8(x)).collect();
+                let dist = dist_lp_32(&a, &b, p32);
+                let lb = lb_cells_lp(&ca, &cb, d, &lut);
+                let lim = lb_limit_lp(dist.to_bits(), d);
+                assert!(
+                    lb <= lim,
+                    "unsound Lp LUT bound at p={p}, d={d}: lb={lb} > lim={lim} (dist={dist})"
+                );
+            }
         }
     }
 }

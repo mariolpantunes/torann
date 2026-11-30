@@ -72,6 +72,12 @@ def pairwise_l1(Q: np.ndarray, pts: np.ndarray) -> np.ndarray:
     """
     m, d = Q.shape
     n = pts.shape[0]
+    if rust.pairwise_lp is not None:
+        return rust.pairwise_lp(
+            np.ascontiguousarray(Q, dtype=np.float64),
+            np.ascontiguousarray(pts, dtype=np.float64),
+            1.0,
+        )
     if d > _PAIRWISE_MAX:
         diff = np.abs(Q[:, None, :] - pts[None, :, :])
         np.minimum(diff, 1.0 - diff, out=diff)
@@ -133,6 +139,12 @@ def pairwise_lp(Q: np.ndarray, pts: np.ndarray, p: float = 1.0) -> np.ndarray:
     p = _validate_p(p)
     if p == 1.0:
         return pairwise_l1(Q, pts)
+    if rust.pairwise_lp is not None:
+        return rust.pairwise_lp(
+            np.ascontiguousarray(Q, dtype=np.float64),
+            np.ascontiguousarray(pts, dtype=np.float64),
+            p,
+        )
     m, d = Q.shape
     n = pts.shape[0]
     if d > _PAIRWISE_MAX:

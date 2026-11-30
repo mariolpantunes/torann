@@ -58,6 +58,7 @@ RustLshIndex: Any
 STATS: bool
 brute_knn: Callable[..., Any] | None
 brute_radius: Callable[..., Any] | None
+pairwise_lp: Callable[..., Any] | None
 weighted_directions: Callable[..., Any] | None
 
 _X86 = frozenset({"x86_64", "amd64", "i386", "i686", "x86"})
@@ -125,6 +126,7 @@ if _cpu_supports_avx2():
             RustLshIndex,
             brute_knn,
             brute_radius,
+            pairwise_lp,
             weighted_directions,
         )
 
@@ -135,6 +137,7 @@ if _cpu_supports_avx2():
         RustLshIndex = None
         brute_knn = None
         brute_radius = None
+        pairwise_lp = None
         weighted_directions = None
         AVAILABLE = False
 else:
@@ -152,7 +155,8 @@ else:
     RustLshIndex = None
     brute_knn = None
     brute_radius = None
+    pairwise_lp = None
     weighted_directions = None
     AVAILABLE = False
 
-__all__ = ["AVAILABLE", "STATS", "RustLshIndex", "brute_knn", "brute_radius", "weighted_directions"]
+__all__ = ["AVAILABLE", "STATS", "RustLshIndex", "brute_knn", "brute_radius", "pairwise_lp", "weighted_directions"]

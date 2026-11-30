@@ -28,7 +28,7 @@ from typing import NamedTuple
 import numpy as np
 from numpy.typing import NDArray
 
-__all__ = ["BaseIndex", "DistArray", "IdArray", "Neighbours", "csr_to_padded"]
+__all__ = ["BaseIndex", "CSRNeighbours", "DistArray", "IdArray", "Neighbours", "csr_to_padded"]
 
 type IdArray = NDArray[np.int64]
 """Neighbour ids. ``-1`` marks padding, never a point."""
@@ -52,6 +52,20 @@ class Neighbours(NamedTuple):
     query, ragged and unpadded.
     """
 
+    ids: IdArray
+    distances: DistArray
+
+
+class CSRNeighbours(NamedTuple):
+    """Compressed Sparse Row (CSR) answer to a batch range query.
+
+    Row ``i`` occupies the slice ``indptr[i] : indptr[i + 1]`` of ``ids``
+    and ``distances``, sorted by ascending toroidal ``L^p`` distance with
+    ties broken by ascending point id. Returned directly by
+    :meth:`ToroidalNN.query_radius_csr` with no dense padding waste.
+    """
+
+    indptr: IdArray
     ids: IdArray
     distances: DistArray
 

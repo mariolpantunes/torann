@@ -72,7 +72,7 @@ from typing import Any, Literal, overload
 import numpy as np
 
 from . import rust
-from .base import IdArray, Neighbours, csr_to_padded
+from .base import CSRNeighbours, IdArray, Neighbours, csr_to_padded
 from .brute import BruteIndex, knn_scan, radius_scan
 from .lsh import PythonLshIndex
 
@@ -109,15 +109,17 @@ _DEFAULT_PROBES = 4
 _DEEP_PROBES = 8  # worth its lookups only where the table cap would bind
 _WALL_GRID = 64
 _DRIFT_FRACTION = 0.15  # retune update() when median candidate drift reaches 15% of neighbour scale
-_PROMOTE_GROWTH = 1.5  # retune promote() when n_points grows by >= 50% since last tune
+_PROMOTE_GROWTH = 1.5  # retune promote() / add() when live points grow by >= 50% since last tune
+_TOMBSTONE_RATIO = 0.25  # compact and retune when deleted slots reach 25% of capacity
 _BRUTE_PYTHON = 12288
 # Rust brute/LSH crossover: (largest d, n up to which exact search serves), from
 # the smallest n where LSH is faster with recall >= 0.95 at every larger n tried
-# (examples/crossover.py on an EPYC 9354, up to n = 64000). Keyed by (mode, p < 1).
+# (Slurm crossover_wide on EPYC 9534, 8 threads, d=2..128, n=512..65536).
+# Keyed by (mode, p < 1).
 _CROSSOVER: dict[tuple[str, bool], tuple[tuple[float, int], ...]] = {
-    ("knn", False): ((4, 512), (32, 2048), (64, 8192), (float("inf"), 65536)),
-    ("knn", True): ((16, 512), (64, 1024), (float("inf"), 8192)),
-    ("radius", False): ((4, 1024), (16, 2048), (64, 512), (float("inf"), 65536)),
+    ("knn", False): ((4, 512), (32, 2048), (float("inf"), 4096)),
+    ("knn", True): ((16, 512), (float("inf"), 1024)),
+    ("radius", False): ((4, 1024), (32, 2048), (float("inf"), 4096)),
     ("radius", True): ((float("inf"), 512),),
 }
 
@@ -254,15 +256,49 @@ def available_backends() -> list[str]:
     return out
 
 
-def _validate_threshold(val: int | None, name: str) -> int | None:
-    if val is None:
+def _validate_threshold(val: int | Literal["auto"] | None, name: str) -> int | None:
+    if val is None or val == "auto":
         return None
     if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
-        raise TypeError(f"{name} must be an integer >= 0 or None, got {type(val).__name__}")
+        raise TypeError(f"{name} must be an integer >= 0, 'auto', or None, got {type(val).__name__}")
     out = int(val)
     if out < 0:
         raise ValueError(f"{name} must be >= 0, got {out}")
     return out
+
+
+def _validate_opt_int(val: int | Literal["auto"] | None, name: str, minimum: int) -> int | None:
+    if val is None or val == "auto":
+        return None
+    if isinstance(val, bool) or not isinstance(val, (int, np.integer)):
+        raise TypeError(f"{name} must be an integer >= {minimum}, 'auto', or None, got {type(val).__name__}")
+    out = int(val)
+    if out < minimum:
+        raise ValueError(f"{name} must be >= {minimum}")
+    return out
+
+
+def _parse_id_arg(ids: Any) -> tuple[np.ndarray, bool]:
+    """Validate a scalar int ID or 1-D sequence/array of int IDs -> (int64 array, is_scalar)."""
+    if isinstance(ids, bool):
+        raise TypeError("point id must be an integer, got bool")
+    if isinstance(ids, (int, np.integer)):
+        return np.array([int(ids)], dtype=np.int64), True
+    arr = np.asarray(ids)
+    if arr.ndim == 0:
+        raise TypeError(f"point id must be an integer, got {type(ids).__name__}")
+    if arr.ndim != 1:
+        raise ValueError(f"ids must be an int or 1-D sequence of ints, got shape {arr.shape}")
+    if arr.size == 0:
+        return np.empty(0, dtype=np.int64), False
+    if arr.dtype == np.bool_ or not np.issubdtype(arr.dtype, np.integer):
+        if arr.dtype == object:
+            for item in arr:
+                if isinstance(item, bool) or not isinstance(item, (int, np.integer)):
+                    raise TypeError(f"point ids must be integers, got {type(item).__name__}")
+            return np.array([int(x) for x in arr], dtype=np.int64), False
+        raise TypeError(f"point ids must be integers, got dtype {arr.dtype}")
+    return arr.astype(np.int64, copy=False), False
 
 
 class ToroidalNN:
@@ -324,28 +360,26 @@ class ToroidalNN:
     def __init__(
         self,
         seed: int | None = None,
-        brute_threshold: int | None = None,
-        num_tables: int | None = None,
-        resolution: int | None = None,
-        dims_per_table: int | None = None,
+        brute_threshold: int | Literal["auto"] | None = "auto",
+        num_tables: int | Literal["auto"] | None = "auto",
+        resolution: int | Literal["auto"] | None = "auto",
+        dims_per_table: int | Literal["auto"] | None = "auto",
         target_bucket_size: int | None = None,
         probes: int | Literal["auto"] = "auto",
         query_block_size: int | None = None,
         backend: str = "auto",
         recall: float | str = "auto",
         p: float = 1.0,
-        brute_threshold_knn: int | None = None,
-        brute_threshold_radius: int | None = None,
+        brute_threshold_knn: int | Literal["auto"] | None = None,
+        brute_threshold_radius: int | Literal["auto"] | None = None,
+        auto_optimize: bool = True,
     ):
-        if resolution is not None and resolution < 2:
-            raise ValueError("resolution must be >= 2")
+        resolution_v = _validate_opt_int(resolution, "resolution", 2)
+        num_tables_v = _validate_opt_int(num_tables, "num_tables", 1)
+        dims_per_table_v = _validate_opt_int(dims_per_table, "dims_per_table", 1)
         if query_block_size is not None and query_block_size < 1:
             raise ValueError("query_block_size must be >= 1")
-        if num_tables is not None and num_tables < 1:
-            raise ValueError("num_tables must be >= 1")
-        if dims_per_table is not None and dims_per_table < 1:
-            raise ValueError("dims_per_table must be >= 1")
-        if probes != "auto" and (isinstance(probes, str) or probes < 0):
+        if probes != "auto" and (isinstance(probes, (str, bool)) or probes < 0):
             raise ValueError(f"probes must be 'auto' or >= 0, got {probes!r}")
         if recall == "auto":
             self.recall: float | str = "auto"
@@ -362,12 +396,13 @@ class ToroidalNN:
             raise ValueError(f"p must be a float in (0, 1], got {p!r}")
 
         self.p = float(p)
+        self.auto_optimize = bool(auto_optimize)
         self.brute_threshold = _validate_threshold(brute_threshold, "brute_threshold")
         self.brute_threshold_knn = _validate_threshold(brute_threshold_knn, "brute_threshold_knn")
         self.brute_threshold_radius = _validate_threshold(brute_threshold_radius, "brute_threshold_radius")
-        self.num_tables = num_tables
-        self.resolution = resolution
-        self.dims_per_table = dims_per_table
+        self.num_tables = num_tables_v
+        self.resolution = resolution_v
+        self.dims_per_table = dims_per_table_v
         self.target_bucket_size = target_bucket_size
         self._auto_probes = probes == "auto"
         self.probes = _DEFAULT_PROBES if probes == "auto" else int(probes)
@@ -377,6 +412,11 @@ class ToroidalNN:
 
         self._rng = np.random.default_rng(seed)
         self._arena = np.empty((0, 0))
+        self._alive: np.ndarray | None = None
+        self._ext_ids: np.ndarray | None = None
+        self._id_to_slot: dict[int, int] | None = None
+        self._next_id = 0
+        self._n_deleted = 0
         self._expected_recall: float | None = None
         self._n_static = 0
         self._d = 0
@@ -389,8 +429,20 @@ class ToroidalNN:
         self._impl: Any = None  # BaseIndex instance; set at fit()
 
     # ------------------------------------------------------------------ #
-    # Lifecycle
+    # Lifecycle & CRUD
     # ------------------------------------------------------------------ #
+
+    @classmethod
+    def create(
+        cls,
+        points: np.ndarray,
+        *,
+        k: int | None = None,
+        radius: float | None = None,
+        **kwargs: Any,
+    ) -> ToroidalNN:
+        """Create and fit a new index from a single ``(d,)`` point or ``(n, d)`` batch."""
+        return cls(**kwargs).fit(points, k=k, radius=radius)
 
     def fit(
         self,
@@ -404,17 +456,15 @@ class ToroidalNN:
         later outgrows the initial scale.
 
         Args:
-            static_points: (n, d) anchors; never move. May be empty
-                (shape ``(0, d)``) when ``candidate_points`` is given —
-                the from-scratch case, where the first batch has nothing
-                to anchor against but itself.
-            candidate_points: (c, d) points that move each epoch. Optional.
-            k: The k the workload will query (ESS: 2*d). Drives tuning.
+            static_points: ``(n, d)`` or ``(d,)`` anchors; never move. May be
+                empty (shape ``(0, d)``) when ``candidate_points`` is given.
+            candidate_points: ``(c, d)`` or ``(d,)`` points that move each epoch.
+            k: The k the workload will query (default ``2 * d``). Drives tuning.
             radius: Alternative tuning hint: the range-query radius.
         """
         S = np.atleast_2d(_to_torus(static_points))
         if S.ndim != 2:
-            raise ValueError("static_points must be an (n, d) array")
+            raise ValueError("static_points must be an (n, d) or (d,) array")
         C = np.atleast_2d(_to_torus(candidate_points)) if candidate_points is not None else None
         if S.shape[0] == 0:
             if C is None or C.shape[0] == 0:
@@ -426,6 +476,11 @@ class ToroidalNN:
             raise ValueError(f"points must have {S.shape[1]} dimensions")
         self._d = S.shape[1]
         self._arena = np.vstack([S, C])
+        self._alive = None
+        self._ext_ids = None
+        self._id_to_slot = None
+        self._next_id = self._arena.shape[0]
+        self._n_deleted = 0
         self._n_static = S.shape[0]
         self._k_hint = int(k) if k is not None else 2 * self._d
         self._radius_hint = float(radius) if radius is not None else None
@@ -440,30 +495,166 @@ class ToroidalNN:
             self._impl.build(self._arena, self._n_static)
         return self
 
-    def update(self, coordinates: np.ndarray) -> None:
-        """Move the candidate tier (one epoch step).
+    def add(self, points: np.ndarray) -> int | IdArray:
+        """Insert a single ``(d,)`` point (returns ``int``) or ``(m, d)`` batch (returns ``IdArray``)."""
+        raw = _to_torus(points)
+        if raw.ndim == 1:
+            is_scalar = True
+            P = raw[None, :]
+        elif raw.ndim == 2:
+            is_scalar = False
+            P = raw
+        else:
+            raise ValueError(f"points must be (d,) or (m, d); got shape {raw.shape}")
+        m, d = P.shape
+        if self._d == 0:
+            if m == 0:
+                raise ValueError("cannot initialize an empty index with zero points")
+            self.fit(P)
+            return 0 if is_scalar else np.arange(m, dtype=np.int64)
+        if d != self._d:
+            raise ValueError(f"points must have {self._d} dimensions, got {d}")
+        if m == 0:
+            return np.empty(0, dtype=np.int64)
 
-        In LSH mode the refresh is *selective*: only points whose key
-        actually changed — i.e. that moved far enough to leave a cell — are
-        re-placed, by delete + merge. When candidate drift from the last
-        tuned snapshot exceeds ``_DRIFT_FRACTION`` of the neighbour scale,
-        the index retunes and rebuilds its tables instead.
+        start_id = self._next_id
+        new_ids = np.arange(start_id, start_id + m, dtype=np.int64)
+        old_slots = self._arena.shape[0]
+        self._arena = np.vstack([self._arena, P])
+        self._next_id += m
+        if self._alive is not None:
+            self._alive = np.concatenate([self._alive, np.ones(m, dtype=bool)])
+        if self._ext_ids is not None:
+            self._ext_ids = np.concatenate([self._ext_ids, new_ids])
+            assert self._id_to_slot is not None
+            for offset, ext_id in enumerate(new_ids):
+                self._id_to_slot[int(ext_id)] = old_slots + offset
 
-        Args:
-            coordinates: (n_candidates, d) new positions, same order as the
-                current candidate tier.
+        was_lsh = self._use_lsh
+        self._impl.promote(np.ascontiguousarray(P))
+        self._n_static = old_slots
+        fit_thr = self._threshold("radius") if self._radius_hint is not None else self._threshold("knn")
+        if not was_lsh and self.n_points > fit_thr:
+            self._build_lsh(self._radius_hint)
+        elif was_lsh:
+            if (
+                self.auto_optimize
+                and self._can_retune()
+                and self._tuned_n > 0
+                and self.n_points >= _PROMOTE_GROWTH * self._tuned_n
+            ):
+                self.optimize()
+            else:
+                self._snapshot_candidates()
+        return int(start_id) if is_scalar else new_ids
+
+    def update(self, ids_or_coordinates: Any, points: np.ndarray | None = None) -> None:
+        """Update point coordinates in place.
+
+        Two call forms:
+        - ``update(ids, points)``: canonical CRUD form; ``ids`` is a single
+          ``int`` (with a ``(d,)`` point) or a 1-D sequence of IDs (with an
+          ``(m, d)`` array). Raises ``KeyError`` for unknown/deleted IDs and
+          ``ValueError`` for duplicate IDs or mismatched lengths.
+        - ``update(coordinates)``: ESS compatibility form replacing the entire
+          candidate tier in place.
         """
         self._check_fitted()
-        new = np.atleast_2d(_to_torus(coordinates))
-        if new.shape != (self.n_candidates, self._d):
-            raise ValueError(f"expected coordinates of shape {(self.n_candidates, self._d)}")
-        self._arena[self._n_static :] = new
-        if self._use_lsh and self._can_retune() and self._cand_ref is not None:
-            disp = float(np.median(_torus_gaps(new[: len(self._cand_ref)], self._cand_ref).sum(axis=1)))
-            if disp >= self._drift_limit:
-                self._build_lsh(self._radius_hint)
-                return
-        self._impl.update(np.ascontiguousarray(new))
+        if points is None:
+            new = np.atleast_2d(_to_torus(ids_or_coordinates))
+            if new.shape != (self.n_candidates, self._d):
+                raise ValueError(f"expected coordinates of shape {(self.n_candidates, self._d)}")
+            self._arena[self._n_static :] = new
+            if self.auto_optimize and self._use_lsh and self._can_retune() and self._cand_ref is not None:
+                disp = float(np.median(_torus_gaps(new[: len(self._cand_ref)], self._cand_ref).sum(axis=1)))
+                if disp >= self._drift_limit:
+                    self.optimize()
+                    return
+            self._impl.update(np.ascontiguousarray(new))
+            return
+
+        ext_ids, is_scalar = _parse_id_arg(ids_or_coordinates)
+        raw = _to_torus(points)
+        if is_scalar:
+            if raw.ndim != 1 or raw.shape[0] != self._d:
+                raise ValueError(f"expected a ({self._d},) point for scalar id, got shape {raw.shape}")
+            P = raw[None, :]
+        else:
+            if raw.ndim == 1 and ext_ids.size == 1:
+                P = raw[None, :]
+            elif raw.ndim == 2:
+                P = raw
+            else:
+                raise ValueError(f"points must have shape ({ext_ids.size}, {self._d}), got {raw.shape}")
+            if P.shape != (ext_ids.size, self._d):
+                raise ValueError(f"points must have shape ({ext_ids.size}, {self._d}), got {P.shape}")
+        if ext_ids.size == 0:
+            return
+        slots = self._resolve_live_slots(ext_ids)
+        if np.unique(slots).size != slots.size:
+            raise ValueError("duplicate ids in update()")
+
+        self._arena[slots] = P
+        # Fast path: all updated slots are inside the candidate tier
+        if slots.min() >= self._n_static:
+            cand = self._arena[self._n_static :]
+            if self.auto_optimize and self._use_lsh and self._can_retune() and self._cand_ref is not None:
+                disp = float(np.median(_torus_gaps(cand[: len(self._cand_ref)], self._cand_ref).sum(axis=1)))
+                if disp >= self._drift_limit:
+                    self.optimize()
+                    return
+            self._impl.update(np.ascontiguousarray(cand))
+            return
+        # Static-tier coordinates moved: rebuild backend tables cleanly
+        if self._use_lsh:
+            if self.auto_optimize and self._can_retune():
+                self.optimize()
+            else:
+                self._make_lsh()
+        else:
+            self._impl.build(self._arena, self._n_static)
+
+    def delete(self, ids: Any) -> None:
+        """Delete one ``int`` ID or a 1-D sequence of IDs (raises ``KeyError`` if absent)."""
+        self._check_fitted()
+        ext_ids, _ = _parse_id_arg(ids)
+        if ext_ids.size == 0:
+            return
+        slots = self._resolve_live_slots(ext_ids)
+        unique_slots = np.unique(slots)
+        if self._alive is None:
+            self._alive = np.ones(self._arena.shape[0], dtype=bool)
+        self._alive[unique_slots] = False
+        self._n_deleted += int(unique_slots.size)
+        if self.auto_optimize and self.n_points > 0 and self._n_deleted >= _TOMBSTONE_RATIO * self._arena.shape[0]:
+            self.optimize()
+
+    def optimize(self, *, k: int | None = None, radius: float | None = None) -> None:
+        """Compact deleted slots (preserving external IDs), retune, and rebuild tables."""
+        self._check_fitted()
+        if k is not None:
+            self._k_hint = int(k)
+        if radius is not None:
+            self._radius_hint = float(radius)
+        if self._alive is not None and self._n_deleted > 0:
+            keep = np.flatnonzero(self._alive)
+            cur_ext = self._ext_ids if self._ext_ids is not None else np.arange(self._arena.shape[0], dtype=np.int64)
+            self._arena = np.ascontiguousarray(self._arena[keep])
+            self._ext_ids = np.ascontiguousarray(cur_ext[keep])
+            self._id_to_slot = {int(eid): i for i, eid in enumerate(self._ext_ids)}
+            self._n_static = int(np.count_nonzero(keep < self._n_static))
+            self._alive = None
+            self._n_deleted = 0
+
+        fit_thr = self._threshold("radius") if self._radius_hint is not None else self._threshold("knn")
+        if self.n_points > fit_thr:
+            self._build_lsh(self._radius_hint)
+        else:
+            self._use_lsh = False
+            self._cand_ref = None
+            self._expected_recall = None
+            self._impl = BruteIndex(p=self.p)
+            self._impl.build(self._arena, self._n_static)
 
     def promote(self, new_candidates: np.ndarray | None = None) -> None:
         """Freeze the candidate tier into the static tier and install a new
@@ -474,17 +665,33 @@ class ToroidalNN:
         self._check_fitted()
         C = self._as_batch(new_candidates)
         was_lsh = self._use_lsh
+        old_slots = self._arena.shape[0]
         self._impl.promote(np.ascontiguousarray(C))
-        self._n_static = self.n_points  # old candidates are static now
+        self._n_static = old_slots  # old candidates are static now
         if C.size:
+            m = C.shape[0]
+            new_ids = np.arange(self._next_id, self._next_id + m, dtype=np.int64)
             self._arena = np.vstack([self._arena, C])
+            self._next_id += m
+            if self._alive is not None:
+                self._alive = np.concatenate([self._alive, np.ones(m, dtype=bool)])
+            if self._ext_ids is not None:
+                self._ext_ids = np.concatenate([self._ext_ids, new_ids])
+                assert self._id_to_slot is not None
+                for offset, ext_id in enumerate(new_ids):
+                    self._id_to_slot[int(ext_id)] = old_slots + offset
         fit_thr = self._threshold("radius") if self._radius_hint is not None else self._threshold("knn")
         if not was_lsh and self.n_points > fit_thr:
             # Crossed the threshold: first full LSH build.
             self._build_lsh(self._radius_hint)
         elif was_lsh:
-            if self._can_retune() and self._tuned_n > 0 and self.n_points >= _PROMOTE_GROWTH * self._tuned_n:
-                self._build_lsh(self._radius_hint)
+            if (
+                self.auto_optimize
+                and self._can_retune()
+                and self._tuned_n > 0
+                and self.n_points >= _PROMOTE_GROWTH * self._tuned_n
+            ):
+                self.optimize()
             else:
                 self._snapshot_candidates()
 
@@ -496,9 +703,9 @@ class ToroidalNN:
         self,
         k: int | None = None,
         queries: np.ndarray | None = None,
-        exclude_ids: IdArray | None = None,
+        exclude_ids: int | IdArray | None = None,
     ) -> Neighbours:
-        """Batch toroidal-L1 k-NN.
+        """Batch toroidal-``L^p`` k-NN (``0 < p <= 1``).
 
         With no arguments this is the ESS inner loop: every candidate point
         queries the whole index (both tiers), excluding itself.
@@ -507,18 +714,18 @@ class ToroidalNN:
             k: Neighbours per query, an integer >= 1 (``int`` or a NumPy
                 integer; a float or bool raises ``TypeError``); defaults
                 to the fit-time hint (2*d).
-            queries: Optional (m, d) explicit queries, or one (d,) query;
-                default is the candidate tier.
-            exclude_ids: Optional per-query point id to exclude, each in
-                ``[-1, n_points)``; ``-1`` excludes nothing (set
-                automatically for the default self-join).
+            queries: Optional ``(m, d)`` explicit queries, or one ``(d,)``
+                query; default is the candidate tier.
+            exclude_ids: Optional **per-query** point id to skip (not a global
+                blacklist): ``int`` (for 1 query) or ``(m,)`` ids where
+                ``exclude_ids[i]`` is skipped only for query ``i``; ``-1``
+                excludes nothing. Set automatically for the default self-join.
 
         Returns:
-            `Neighbours` of shape (m, k), sorted by distance with equal
-            distances in ascending id order; rows are padded with
-            -1 / inf only when fewer than k points exist.
-            In LSH mode under-filled queries are completed by prefix
-            relaxation, so k results are guaranteed without a brute scan.
+            `Neighbours` of shape ``(m, k)``, sorted by ascending toroidal
+            ``L^p`` distance with equal distances in ascending id order; rows
+            are padded with ``-1`` / ``inf`` only when fewer than ``k`` live
+            points exist.
         """
         self._check_fitted()
         if k is not None and (isinstance(k, bool) or not isinstance(k, (int, np.integer))):
@@ -527,19 +734,18 @@ class ToroidalNN:
         if kq < 1:
             raise ValueError("k must be >= 1")
         Q, ex = self._resolve_queries(queries, exclude_ids)
+        # If deleted tombstones exist, over-fetch so stripping dead slots still fills k
+        ask_k = min(self._arena.shape[0], kq + self._n_deleted) if self._n_deleted > 0 else kq
         if self.is_approximate_knn:
             if not self._use_lsh:
                 self._build_lsh(self._radius_hint)
-            return Neighbours(*self._impl.query_knn(np.ascontiguousarray(Q), kq, ex))
-        if self._use_lsh:
-            ids, dst = knn_scan(self._arena, Q, kq, ex, p=self.p)
-            return Neighbours(ids, dst)
-        return Neighbours(*self._impl.query_knn(np.ascontiguousarray(Q), kq, ex))
+            ids, dst = self._impl.query_knn(np.ascontiguousarray(Q), ask_k, ex)
+        elif self._use_lsh:
+            ids, dst = knn_scan(self._arena, Q, ask_k, ex, p=self.p)
+        else:
+            ids, dst = self._impl.query_knn(np.ascontiguousarray(Q), ask_k, ex)
+        return self._finish_knn_output(ids, dst, kq)
 
-    # `pad` chooses between two unrelated shapes, so it is overloaded rather
-    # than left as a union: without this every caller of the padded form has
-    # to prove to a type checker that it did not get the list, which is a
-    # cast at each site to restate what the literal already says.
     @overload
     def query_radius(
         self,
@@ -548,6 +754,7 @@ class ToroidalNN:
         exact: bool = ...,
         *,
         pad: Literal[True],
+        exclude_ids: int | IdArray | None = ...,
     ) -> Neighbours: ...
 
     @overload
@@ -557,6 +764,7 @@ class ToroidalNN:
         queries: np.ndarray | None = ...,
         exact: bool = ...,
         pad: Literal[False] = ...,
+        exclude_ids: int | IdArray | None = ...,
     ) -> list[Neighbours]: ...
 
     def query_radius(
@@ -565,40 +773,55 @@ class ToroidalNN:
         queries: np.ndarray | None = None,
         exact: bool = False,
         pad: bool = False,
+        exclude_ids: int | IdArray | None = None,
     ) -> list[Neighbours] | Neighbours:
-        """Batch range query: indexed points within toroidal L1 ``radius``.
-
-        In LSH mode this is a post-filter on the hash candidate set (recall
-        falls off for radii beyond the probe reach ~2/B per dimension);
-        ``exact=True`` forces the exact path.
+        """Batch range query: live points within closed toroidal ``L^p`` ball ``<= radius``.
 
         Args:
-            radius: Inclusive toroidal-L1 cutoff (closed ball), ``>= 0``;
-                ``inf`` returns every point, NaN or a negative value
-                raises ``ValueError``.
-            queries: Optional (m, d) explicit queries; default is the
+            radius: Inclusive toroidal-``L^p`` cutoff (``>= 0``; ``inf``
+                returns every live point; NaN or negative raises ``ValueError``).
+            queries: Optional ``(m, d)`` or ``(d,)`` queries; default is the
                 candidate tier.
             exact: Force the exact scan even in LSH mode.
-            pad: Return the dense ``(m, width)`` `Neighbours` instead of a
-                list — ``-1`` / ``inf`` padded, exactly what :meth:`query`
-                returns,
-                so a caller can switch between k-NN and radius without
-                reshaping anything. Prefer it: the list costs a Python pass
-                over ``m`` to build and almost always a second one to
-                consume, and against the compiled kernel those two passes are
-                a third of the call.
+            pad: Return dense ``(m, width)`` `Neighbours` instead of a ragged
+                list. For zero-padding overhead prefer :meth:`query_radius_csr`.
+            exclude_ids: Optional **per-query** point id to skip (not a global
+                blacklist): ``int`` or ``(m,)`` where ``exclude_ids[i]`` is
+                skipped only for query ``i`` (``-1`` excludes nothing).
 
         Returns:
-            With ``pad``: one `Neighbours` of shape ``(m, width)``.
+            With ``pad=True``: one `Neighbours` of shape ``(m, width)``.
             Otherwise one `Neighbours` per query, ragged and sorted by
-            distance, equal distances by ascending id. The querying
-            candidate itself is excluded for the default self-join.
+            ascending ``L^p`` distance (ties by ascending id).
+        """
+        csr = self.query_radius_csr(radius, queries=queries, exact=exact, exclude_ids=exclude_ids)
+        m = csr.indptr.shape[0] - 1
+        if pad:
+            return csr_to_padded(csr.indptr, csr.ids, csr.distances, m)
+        return [
+            Neighbours(csr.ids[csr.indptr[i] : csr.indptr[i + 1]], csr.distances[csr.indptr[i] : csr.indptr[i + 1]])
+            for i in range(m)
+        ]
+
+    def query_radius_csr(
+        self,
+        radius: float,
+        queries: np.ndarray | None = None,
+        exact: bool = False,
+        exclude_ids: int | IdArray | None = None,
+    ) -> CSRNeighbours:
+        """Batch range query returning CSR ``CSRNeighbours(indptr, ids, distances)``.
+
+        Each row slice ``indptr[i] : indptr[i + 1]`` is sorted by ascending
+        toroidal ``L^p`` distance with ties broken by ascending point id.
+        ``exclude_ids`` is **per-query, not a global blacklist** (``exclude_ids[i]``
+        is skipped only for query ``i``; ``-1`` skips nothing).
         """
         self._check_fitted()
         radius = float(radius)
         if not radius >= 0.0:  # also catches NaN
             raise ValueError(f"radius must be >= 0 (inf allowed), got {radius}")
-        Q, ex = self._resolve_queries(queries, None)
+        Q, ex = self._resolve_queries(queries, exclude_ids)
         if not exact and self.is_approximate_radius:
             if not self._use_lsh:
                 self._build_lsh(radius)
@@ -607,10 +830,7 @@ class ToroidalNN:
             indptr, ids, dst = radius_scan(self._arena, Q, radius, ex, p=self.p)
         else:
             indptr, ids, dst = self._impl.query_radius(np.ascontiguousarray(Q), radius, ex)
-        m = Q.shape[0]
-        if pad:
-            return csr_to_padded(indptr, ids, dst, m)
-        return [Neighbours(ids[indptr[i] : indptr[i + 1]], dst[indptr[i] : indptr[i + 1]]) for i in range(m)]
+        return self._finish_csr_output(indptr, ids, dst)
 
     # ------------------------------------------------------------------ #
     # Tuning and implementation selection
@@ -784,12 +1004,73 @@ class ToroidalNN:
     # Helpers & introspection
     # ------------------------------------------------------------------ #
 
+    def _resolve_live_slots(self, ext_ids: np.ndarray) -> np.ndarray:
+        """Map external IDs to internal arena slots; raise KeyError if any ID is absent/deleted."""
+        n_slots = self._arena.shape[0]
+        slots = np.empty(ext_ids.size, dtype=np.int64)
+        if self._id_to_slot is None:
+            for i, eid in enumerate(ext_ids):
+                v = int(eid)
+                if v < 0 or v >= n_slots or (self._alive is not None and not self._alive[v]):
+                    raise KeyError(f"point id {v} not in index")
+                slots[i] = v
+        else:
+            for i, eid in enumerate(ext_ids):
+                v = int(eid)
+                s = self._id_to_slot.get(v)
+                if s is None or (self._alive is not None and not self._alive[s]):
+                    raise KeyError(f"point id {v} not in index")
+                slots[i] = s
+        return slots
+
+    def _finish_knn_output(self, ids: np.ndarray, dst: np.ndarray, kq: int) -> Neighbours:
+        """Filter deleted slots and remap internal slots -> external IDs (zero-copy fast path)."""
+        if self._alive is None and self._ext_ids is None:
+            return Neighbours(ids, dst)
+        m = ids.shape[0]
+        if self._alive is not None:
+            out_ids = np.full((m, kq), -1, dtype=np.int64)
+            out_dst = np.full((m, kq), np.inf, dtype=np.float64)
+            for i in range(m):
+                row_id = ids[i]
+                valid = (row_id >= 0) & self._alive[np.maximum(row_id, 0)]
+                kept = np.flatnonzero(valid)[:kq]
+                cnt = kept.size
+                if cnt:
+                    out_ids[i, :cnt] = row_id[kept]
+                    out_dst[i, :cnt] = dst[i, kept]
+            ids, dst = out_ids, out_dst
+        if self._ext_ids is not None:
+            mapped = np.where(ids >= 0, self._ext_ids[np.maximum(ids, 0)], -1)
+            return Neighbours(mapped, dst)
+        return Neighbours(ids, dst)
+
+    def _finish_csr_output(self, indptr: np.ndarray, ids: np.ndarray, dst: np.ndarray) -> CSRNeighbours:
+        """Filter deleted slots and remap internal slots -> external IDs in CSR output."""
+        if self._alive is None and self._ext_ids is None:
+            return CSRNeighbours(indptr, ids, dst)
+        if self._alive is not None:
+            keep = self._alive[ids] if ids.size else np.empty(0, dtype=bool)
+            m = indptr.shape[0] - 1
+            new_indptr = np.zeros(m + 1, dtype=np.int64)
+            if keep.size:
+                csum = np.empty(keep.size + 1, dtype=np.int64)
+                csum[0] = 0
+                np.cumsum(keep, out=csum[1:])
+                new_indptr = csum[indptr]
+            ids = ids[keep]
+            dst = dst[keep]
+            indptr = new_indptr
+        if self._ext_ids is not None and ids.size:
+            ids = self._ext_ids[ids]
+        return CSRNeighbours(indptr, ids, dst)
+
     def _resolve_queries(self, queries, exclude_ids):
         if queries is None:
             if self.n_candidates == 0:
                 raise ValueError("no candidate tier; pass explicit queries")
             Q = self._arena[self._n_static :]
-            ex = np.arange(self._n_static, self.n_points)
+            ex = np.arange(self._n_static, self._arena.shape[0], dtype=np.int64)
         else:
             Q = np.atleast_2d(_to_torus(queries))
             if Q.ndim != 2:
@@ -798,11 +1079,24 @@ class ToroidalNN:
                 raise ValueError(f"queries must have {self._d} dimensions")
             ex = None
         if exclude_ids is not None:
-            ex = np.asarray(exclude_ids, dtype=np.int64)
-            if ex.shape != (Q.shape[0],):
+            ex_ext, _ = _parse_id_arg(exclude_ids)
+            if ex_ext.shape != (Q.shape[0],):
                 raise ValueError("exclude_ids must have one id per query")
-            if ex.size and (ex.min() < -1 or ex.max() >= self.n_points):
-                raise ValueError(f"exclude_ids must be in [-1, {self.n_points}); -1 excludes nothing")
+            if self._id_to_slot is None:
+                n_slots = self._arena.shape[0]
+                if ex_ext.size and (ex_ext.min() < -1 or ex_ext.max() >= n_slots):
+                    raise ValueError(f"exclude_ids must be in [-1, {n_slots}); -1 excludes nothing")
+                ex = ex_ext
+            else:
+                ex = np.full(ex_ext.shape, -1, dtype=np.int64)
+                for i, eid in enumerate(ex_ext):
+                    v = int(eid)
+                    if v == -1:
+                        continue
+                    slot = self._id_to_slot.get(v)
+                    if slot is None:
+                        raise ValueError(f"exclude_ids entry {v} is not a known point id (-1 excludes nothing)")
+                    ex[i] = slot
         return Q, ex
 
     def _as_batch(self, points) -> np.ndarray:
@@ -814,13 +1108,65 @@ class ToroidalNN:
         return P
 
     def _check_fitted(self) -> None:
+        if self._arena.size == 0 or self.n_points == 0:
+            raise RuntimeError("index is empty; call fit(), create(), or add() first")
+
+    # ------------------------------------------------------------------ #
+    # Collection protocol & properties
+    # ------------------------------------------------------------------ #
+
+    def __len__(self) -> int:
+        return self._arena.shape[0] - self._n_deleted
+
+    def __bool__(self) -> bool:
+        return len(self) > 0
+
+    def __contains__(self, point_id: object) -> bool:
+        if isinstance(point_id, bool) or not isinstance(point_id, (int, np.integer)):
+            return False
+        v = int(point_id)
+        if self._id_to_slot is None:
+            return 0 <= v < self._arena.shape[0] and (self._alive is None or bool(self._alive[v]))
+        slot = self._id_to_slot.get(v)
+        return slot is not None and (self._alive is None or bool(self._alive[slot]))
+
+    def __getitem__(self, point_ids: Any) -> np.ndarray:
+        self._check_fitted()
+        ext_ids, is_scalar = _parse_id_arg(point_ids)
+        slots = self._resolve_live_slots(ext_ids)
+        return self._arena[slots[0]] if is_scalar else self._arena[slots]
+
+    def __delitem__(self, point_ids: Any) -> None:
+        self.delete(point_ids)
+
+    def __iter__(self):
+        return (int(eid) for eid in self.ids)
+
+    def __repr__(self) -> str:
+        return (
+            f"ToroidalNN(n={len(self)}, d={self._d}, p={self.p}, "
+            f"backend={self.backend_name or self.backend!r}, L={self.n_tables})"
+        )
+
+    @property
+    def ids(self) -> IdArray:
+        """Live external point IDs."""
         if self._arena.size == 0:
-            raise RuntimeError("index is empty; call fit() first")
+            return np.empty(0, dtype=np.int64)
+        all_ids = self._ext_ids if self._ext_ids is not None else np.arange(self._arena.shape[0], dtype=np.int64)
+        return all_ids[self._alive] if self._alive is not None else all_ids.copy()
+
+    @property
+    def points(self) -> np.ndarray:
+        """Coordinates of all live indexed points, shape ``(len(self), d)``."""
+        if self._arena.size == 0:
+            return np.empty((0, self._d), dtype=np.float64)
+        return self._arena[self._alive] if self._alive is not None else self._arena
 
     @property
     def n_points(self) -> int:
-        """Total indexed points (both tiers)."""
-        return self._arena.shape[0]
+        """Total live indexed points."""
+        return self._arena.shape[0] - self._n_deleted
 
     @property
     def n_static(self) -> int:

@@ -79,14 +79,33 @@ target rather than pinning a width.
 
 ## Quick Start
 
+### General LSH Collection API (`create`, `add`, `update`, `delete`, `optimize`)
+
 ```python
 import numpy as np
 from torann import ToroidalNN
 
-d = 16
-static = np.random.rand(15_000, d)      # anchors: never move
-batch = np.random.rand(3_000, d)        # candidates: move each epoch
+rng = np.random.default_rng(42)
+nn = ToroidalNN.create(rng.random((15_000, 16)), seed=42)  # every knob defaults to "auto"
 
+p_id = nn.add(rng.random(16))               # single point -> int ID
+batch_ids = nn.add(rng.random((3_000, 16))) # batch -> int64 IdArray
+
+nn.update(p_id, rng.random(16))             # O(1) in-place update by ID
+nn.update(batch_ids, rng.random((3_000, 16)))
+nn.delete(p_id)                             # or `del nn[p_id]`
+nn.optimize()                               # compact tombstones & retune (also auto on drift/growth)
+
+len(nn), batch_ids[0] in nn, nn[batch_ids[0]]  # standard Python collection protocol
+
+# Queries (single (d,) point or (m, d) batch; rows sorted by ascending toroidal L^p distance)
+res = nn.query(k=8, queries=nn[batch_ids], exclude_ids=batch_ids)
+csr = nn.query_radius_csr(0.25, queries=nn[batch_ids], exclude_ids=batch_ids)
+```
+
+### ESS Epoch Lifecycle (Two-Tier Convenience Wrappers)
+
+```python
 nn = ToroidalNN(seed=42)
 nn.fit(static, batch, k=2*d)            # build + tune from zero
 
@@ -100,22 +119,26 @@ nn.promote(next_batch)                  # candidates freeze into anchors
 
 nn.query_radius(0.25)                   # range query, one Neighbours per query
 nn.query_radius(0.25, pad=True)         # the same, dense and -1/inf padded
+nn.query_radius_csr(0.25)               # zero-padding CSRNeighbours(indptr, ids, distances)
 nn.query(k=8, queries=Q)                # arbitrary external queries
 ```
 
 Inputs may be any finite coordinates (reduced mod 1; NaN or inf raises
-`ValueError` and leaves the index unchanged). Every result row is sorted by
-distance, ties by ascending id, on every backend.
+`ValueError` and leaves the index unchanged; unknown/deleted IDs raise
+`KeyError`; non-integer IDs raise `TypeError`). Every result row of `query`,
+`query_radius`, and `query_radius_csr` is sorted by **ascending toroidal $L^p$
+distance** ($0 < p \le 1$), ties by ascending ID, on every backend.
+`exclude_ids` is **per-query, not a global blacklist**: `exclude_ids[i]` is
+skipped only for query `i` (`-1` skips nothing), so querying all points with
+`exclude_ids=nn.ids` skips only each point's self-match.
 
-Knobs (all optional — tuning fills them in): `num_tables`, `resolution`,
-`dims_per_table`, `target_bucket_size`, `probes` (`"auto"` chooses with the
-hash depth and tables), `brute_threshold` (or
-mode-specific `brute_threshold_knn`, `brute_threshold_radius`; calibrate on a
-workload with `tune_thresholds`; the defaults depend on `d`, the mode and `p`), `recall` (`"auto"` or a target in `(0, 1)`
-for finding the k-th neighbour, which sizes `num_tables`; `expected_recall`
-reports what the tuned index predicts), `p` (toroidal $L^p$ exponent in
-`(0, 1]`, default `1.0`), `backend` (`"auto"` prefers the fastest installed
-of `rust`, `python`).
+All hyperparameters have defaults (`"auto"` where tuned by heuristic, or a
+tested constant): `p=1.0` (toroidal $L^p$ exponent in `(0, 1]`), `recall="auto"`
+(`0.96` for $p=1$, `0.98` for $p<1$), `auto_optimize=True`, `num_tables="auto"`,
+`resolution="auto"`, `dims_per_table="auto"`, `probes="auto"`,
+`brute_threshold="auto"` (or mode-specific `brute_threshold_knn`,
+`brute_threshold_radius`; calibrate on a workload with `tune_thresholds`), and
+`backend="auto"` (`rust`, then `python`).
 
 ## How it works
 

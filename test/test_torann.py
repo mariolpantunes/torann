@@ -1685,12 +1685,12 @@ class TestCrossoverThresholds(unittest.TestCase):
         table = {  # (d, p): (k-NN threshold, radius threshold)
             (2, 1.0): (512, 1024),
             (8, 1.0): (2048, 2048),
-            (32, 1.0): (2048, 512),
-            (64, 1.0): (8192, 512),
-            (100, 1.0): (65536, 65536),
+            (32, 1.0): (2048, 2048),
+            (64, 1.0): (4096, 4096),
+            (100, 1.0): (4096, 4096),
             (16, 0.5): (512, 512),
             (32, 0.5): (1024, 512),
-            (100, 0.25): (8192, 512),
+            (100, 0.25): (1024, 512),
         }
         pts = np.random.default_rng(1)
         for (d, p), (knn, radius) in table.items():
@@ -1708,7 +1708,7 @@ class TestCrossoverThresholds(unittest.TestCase):
 
     def test_invalid_thresholds_raise(self):
         for kw in ("brute_threshold", "brute_threshold_knn", "brute_threshold_radius"):
-            for bad in (-1, -100, True, False, 1.5, "auto"):
+            for bad in (-1, -100, True, False, 1.5, "invalid"):
                 with self.subTest(kw=kw, bad=bad), self.assertRaises((ValueError, TypeError)):
                     ToroidalNN(**{kw: bad})  # type: ignore[arg-type]
 
