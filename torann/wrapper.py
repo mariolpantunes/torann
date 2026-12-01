@@ -749,6 +749,7 @@ class ToroidalNN:
 
         if self._use_lsh:
             self._make_lsh()
+            self._snapshot_candidates()
         else:
             self._impl.build(self._arena, self._n_static)
 

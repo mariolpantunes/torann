@@ -286,6 +286,60 @@ class TestAPIHardening(unittest.TestCase):
             with self.assertRaises(TypeError):
                 nn.demote(True)
 
+    def test_demote_refreshes_cand_ref_and_drift_optimize(self):
+        # Regression test for GitHub #8: demote() in LSH mode must refresh
+        # _cand_ref so subsequent update() drift still triggers optimize().
+        rng = np.random.default_rng(3)
+        static = rng.uniform(0.0, 1.0, size=(512, 16))
+        new = rng.uniform(0.0, 1.0, size=(512, 16))
+
+        # Case 1: promote() empties candidates (_cand_ref -> None), then demote()
+        # repopulates the candidate tier (ESS p<1 workflow; brute_threshold=512
+        # matches native p<1 crossover so pure-Python backend also exercises LSH).
+        nn = ToroidalNN(seed=3, p=0.5, brute_threshold=512).fit(static, k=16, radius=36.67)
+        for lo in range(0, 512, 32):
+            nn.promote(new[lo : lo + 32])
+        nn.promote()
+        self.assertTrue(nn.is_approximate)
+        self.assertIsNone(nn._cand_ref)
+
+        nn.demote(np.arange(512, 1024, dtype=np.int64))
+        self.assertIsNotNone(nn._cand_ref)
+        assert nn._cand_ref is not None
+        self.assertEqual(nn._cand_ref.shape, (256, 16))
+        np.testing.assert_array_equal(nn._cand_ref, nn.candidates[:256])
+
+        s_before = nn._S.copy()
+        moved = (nn.candidates + 0.5) % 1.0
+        nn.update(moved)
+        self.assertFalse(np.array_equal(nn._S, s_before))
+        assert nn._cand_ref is not None
+        np.testing.assert_allclose(nn._cand_ref, moved[:256])
+
+        # Case 2: partial candidates before demote() -> _cand_ref grows to
+        # cover the expanded candidate tier and ID-based update() triggers drift.
+        pts = rng.uniform(0.0, 1.0, size=(120, 8))
+        nn2 = ToroidalNN(seed=5, p=1.0, brute_threshold=10).fit(pts[:104], pts[104:], k=8)
+        self.assertTrue(nn2.is_approximate)
+        assert nn2._cand_ref is not None
+        self.assertEqual(nn2._cand_ref.shape, (16, 8))
+
+        nn2.demote(np.arange(40, 104, dtype=np.int64))
+        assert nn2._cand_ref is not None
+        self.assertEqual(nn2._cand_ref.shape, (80, 8))
+        np.testing.assert_array_equal(nn2._cand_ref, nn2.candidates)
+
+        s2_before = nn2._S.copy()
+        moved2 = (nn2.candidates + 0.5) % 1.0
+        nn2.update(nn2.candidate_ids, moved2)
+        self.assertFalse(np.array_equal(nn2._S, s2_before))
+
+        # Case 3: brute mode leaves _cand_ref as None.
+        nn_brute = ToroidalNN(seed=0, brute_threshold=1000).fit(pts[:104], k=8)
+        nn_brute.demote(np.arange(80, 104, dtype=np.int64))
+        self.assertFalse(nn_brute.is_approximate)
+        self.assertIsNone(nn_brute._cand_ref)
+
     def test_query_exact_escape_in_lsh_mode(self):
         rng = np.random.default_rng(3)
         pts = rng.random((120, 8))
