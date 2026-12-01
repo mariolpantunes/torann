@@ -60,6 +60,7 @@ brute_knn: Callable[..., Any] | None
 brute_radius: Callable[..., Any] | None
 pairwise_lp: Callable[..., Any] | None
 weighted_directions: Callable[..., Any] | None
+weighted_directions_csr: Callable[..., Any] | None
 
 _X86 = frozenset({"x86_64", "amd64", "i386", "i686", "x86"})
 
@@ -128,6 +129,7 @@ if _cpu_supports_avx2():
             brute_radius,
             pairwise_lp,
             weighted_directions,
+            weighted_directions_csr,
         )
 
         BaseIndex.register(RustLshIndex)
@@ -139,6 +141,7 @@ if _cpu_supports_avx2():
         brute_radius = None
         pairwise_lp = None
         weighted_directions = None
+        weighted_directions_csr = None
         AVAILABLE = False
 else:
     logger.warning(
@@ -157,6 +160,16 @@ else:
     brute_radius = None
     pairwise_lp = None
     weighted_directions = None
+    weighted_directions_csr = None
     AVAILABLE = False
 
-__all__ = ["AVAILABLE", "STATS", "RustLshIndex", "brute_knn", "brute_radius", "pairwise_lp", "weighted_directions"]
+__all__ = [
+    "AVAILABLE",
+    "STATS",
+    "RustLshIndex",
+    "brute_knn",
+    "brute_radius",
+    "pairwise_lp",
+    "weighted_directions",
+    "weighted_directions_csr",
+]

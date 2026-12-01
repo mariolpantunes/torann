@@ -69,6 +69,20 @@ class CSRNeighbours(NamedTuple):
     ids: IdArray
     distances: DistArray
 
+    def weighted_directions(
+        self,
+        points: np.ndarray,
+        queries: np.ndarray,
+        weights: np.ndarray,
+    ) -> np.ndarray:
+        """Compute weighted toroidal-L1 unit directions directly from this CSR result.
+
+        Delegates to :func:`torann.native.weighted_directions_csr`.
+        """
+        from . import native
+
+        return native.weighted_directions_csr(points, queries, self.indptr, self.ids, weights)
+
 
 def csr_to_padded(indptr: IdArray, ids: IdArray, dists: DistArray, m: int) -> Neighbours:
     """CSR range results → the dense padded form ``query_knn`` returns.

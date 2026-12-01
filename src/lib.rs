@@ -3883,17 +3883,192 @@ fn weighted_directions<'py>(
     swapped.into_pyarray(py).reshape([nw, m, d])
 }
 
-/// Parallel no-heap un-rooted toroidal `L^p` sum matrix: `out[i, j] = sum_k delta(q[i,k], pts[j,k])^p`.
+/// Minimum `nnz * d` work before `weighted_directions_csr` fans out across rayon threads.
+const CSR_DIR_PAR_MIN_WORK: usize = 32_000;
+
+/// Compute weighted toroidal L1 unit directions for one CSR row range `start..end`.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn accumulate_csr_row(
+    pts: &[f64],
+    q: &[f64],
+    idv: &[i64],
+    wv: &[f64],
+    n: usize,
+    d: usize,
+    nw: usize,
+    nnz: usize,
+    start: usize,
+    end: usize,
+    sign: &mut [f64],
+    acc: &mut [f64],
+) {
+    for idx in start..end {
+        let id = idv[idx];
+        if id < 0 || (id as usize) >= n {
+            continue;
+        }
+        if (0..nw).all(|t| wv[t * nnz + idx] == 0.0) {
+            continue;
+        }
+        let p = &pts[id as usize * d..(id as usize + 1) * d];
+        let mut norm = 0.0f64;
+        for l in 0..d {
+            let t = q[l].algebraic_sub(p[l]);
+            let t = t.algebraic_sub(t.round_ties_even());
+            sign[l] = if t > 0.0 {
+                1.0
+            } else if t < 0.0 {
+                -1.0
+            } else {
+                0.0
+            };
+            norm += sign[l].abs();
+        }
+        let inv = 1.0f64.algebraic_div(if norm > 1e-9 { norm } else { 1e-9 });
+        for t in 0..nw {
+            let coef = wv[t * nnz + idx].algebraic_mul(inv);
+            if coef == 0.0 {
+                continue;
+            }
+            let row = &mut acc[t * d..(t + 1) * d];
+            for l in 0..d {
+                row[l] = row[l].algebraic_add(coef.algebraic_mul(sign[l]));
+            }
+        }
+    }
+}
+
+/// Fused CSR weighted toroidal-L1 unit directions: zero padding, empty rows give zero vectors.
 ///
-/// Mirrors `torann.brute.pairwise_lp` (un-rooted sum, rank-equivalent to `L^p`
-/// for all `p > 0`).
+/// Same geometry, half-to-even wrap, and zero-norm floor as `weighted_directions`,
+/// operating directly on `(indptr, ids)` with `weights` of shape `(w, nnz)`.
+/// Returns `(w, m, d)` float64.
 #[pyfunction]
-#[pyo3(signature = (queries, points, p=1.0))]
+#[pyo3(signature = (points, queries, indptr, ids, weights))]
+fn weighted_directions_csr<'py>(
+    py: Python<'py>,
+    points: PyReadonlyArray2<'py, f64>,
+    queries: PyReadonlyArray2<'py, f64>,
+    indptr: PyReadonlyArray1<'py, i64>,
+    ids: PyReadonlyArray1<'py, i64>,
+    weights: PyReadonlyArray2<'py, f64>,
+) -> PyResult<Bound<'py, PyArray3<f64>>> {
+    let (n, d) = (points.shape()[0], points.shape()[1]);
+    let m = queries.shape()[0];
+    if queries.shape()[1] != d {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "points and queries must have the same number of columns",
+        ));
+    }
+    if indptr.shape()[0] != m + 1 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "indptr must have length m + 1",
+        ));
+    }
+    let nnz = ids.shape()[0];
+    let nw = weights.shape()[0];
+    if weights.shape()[1] != nnz {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "weights must have shape (w, nnz) matching ids",
+        ));
+    }
+    let pts = points.as_slice()?;
+    let qs = queries.as_slice()?;
+    let ip = indptr.as_slice()?;
+    let idv = ids.as_slice()?;
+    let wv = weights.as_slice()?;
+
+    for i in 0..m {
+        let s = ip[i];
+        let e = ip[i + 1];
+        if s < 0 || e < s || (e as usize) > nnz {
+            return Err(pyo3::exceptions::PyValueError::new_err(
+                "indptr entries must be monotonic within [0, nnz]",
+            ));
+        }
+    }
+
+    if nw == 0 || m == 0 || d == 0 || nnz == 0 {
+        return vec![0.0f64; nw * m * d]
+            .into_pyarray(py)
+            .reshape([nw, m, d]);
+    }
+
+    let work = nnz.saturating_mul(d);
+    if work < CSR_DIR_PAR_MIN_WORK || m == 1 {
+        let mut out = vec![0.0f64; nw * m * d];
+        py.detach(|| {
+            let mut sign = vec![0.0f64; d];
+            let mut acc = vec![0.0f64; nw * d];
+            for i in 0..m {
+                let start = ip[i] as usize;
+                let end = ip[i + 1] as usize;
+                if start == end {
+                    continue;
+                }
+                acc.fill(0.0);
+                let q = &qs[i * d..(i + 1) * d];
+                accumulate_csr_row(
+                    pts, q, idv, wv, n, d, nw, nnz, start, end, &mut sign, &mut acc,
+                );
+                for t in 0..nw {
+                    out[(t * m + i) * d..(t * m + i + 1) * d]
+                        .copy_from_slice(&acc[t * d..(t + 1) * d]);
+                }
+            }
+        });
+        return out.into_pyarray(py).reshape([nw, m, d]);
+    }
+
+    let out: Vec<f64> = py.detach(|| {
+        (0..m)
+            .into_par_iter()
+            .map_init(
+                || vec![0.0f64; d],
+                |sign: &mut Vec<f64>, i| {
+                    let mut acc = vec![0.0f64; nw * d];
+                    let start = ip[i] as usize;
+                    let end = ip[i + 1] as usize;
+                    if start < end {
+                        let q = &qs[i * d..(i + 1) * d];
+                        accumulate_csr_row(
+                            pts, q, idv, wv, n, d, nw, nnz, start, end, sign, &mut acc,
+                        );
+                    }
+                    acc
+                },
+            )
+            .flatten()
+            .collect()
+    });
+
+    if nw == 1 {
+        return out.into_pyarray(py).reshape([1, m, d]);
+    }
+    let mut swapped = vec![0.0f64; nw * m * d];
+    for i in 0..m {
+        for t in 0..nw {
+            swapped[(t * m + i) * d..(t * m + i + 1) * d]
+                .copy_from_slice(&out[(i * nw + t) * d..(i * nw + t + 1) * d]);
+        }
+    }
+    swapped.into_pyarray(py).reshape([nw, m, d])
+}
+
+/// Parallel no-heap toroidal `L^p` distance matrix.
+///
+/// When `rooted=false` (default, matching `torann.brute.pairwise_lp`), returns the
+/// un-rooted sum `sum_k delta(q[i,k], pts[j,k])^p`; when `rooted=true`, raises each
+/// entry to `1 / p` to return the exact toroidal `L^p` distance.
+#[pyfunction]
+#[pyo3(signature = (queries, points, p=1.0, rooted=false))]
 fn pairwise_lp<'py>(
     py: Python<'py>,
     queries: PyReadonlyArray2<'py, f64>,
     points: PyReadonlyArray2<'py, f64>,
     p: f64,
+    rooted: bool,
 ) -> PyResult<Bound<'py, PyArray2<f64>>> {
     if !p.is_finite() || p <= 0.0 {
         return Err(pyo3::exceptions::PyValueError::new_err(
@@ -3909,14 +4084,22 @@ fn pairwise_lp<'py>(
             p_shape[1]
         )));
     }
-    let qs = queries.as_slice()?.to_vec();
-    let pts = points.as_slice()?.to_vec();
+    let qs = queries.as_slice()?;
+    let pts = points.as_slice()?;
     let mut out = vec![0.0f64; m * n];
+    let inv_p = 1.0 / p;
     py.detach(|| {
         out.par_chunks_mut(n).enumerate().for_each(|(qi, row)| {
             let q = &qs[qi * d..(qi + 1) * d];
             for (j, cell) in row.iter_mut().enumerate() {
-                *cell = lp_64_dyn(q, &pts[j * d..(j + 1) * d], d, p);
+                let s = lp_64_dyn(q, &pts[j * d..(j + 1) * d], d, p);
+                *cell = if !rooted || p == 1.0 {
+                    s
+                } else if p == 0.5 {
+                    s * s
+                } else {
+                    s.powf(inv_p)
+                };
             }
         });
     });
@@ -3933,6 +4116,7 @@ fn torann_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(brute_radius, m)?)?;
     m.add_function(wrap_pyfunction!(pairwise_lp, m)?)?;
     m.add_function(wrap_pyfunction!(weighted_directions, m)?)?;
+    m.add_function(wrap_pyfunction!(weighted_directions_csr, m)?)?;
     Ok(())
 }
 

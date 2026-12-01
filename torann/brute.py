@@ -128,13 +128,14 @@ def _root(x: np.ndarray, p: float) -> np.ndarray:
     return np.power(x, 1.0 / p)
 
 
-def pairwise_lp(Q: np.ndarray, pts: np.ndarray, p: float = 1.0) -> np.ndarray:
-    r"""Un-rooted toroidal-``L^p`` sum matrix $\sum_{i=1}^d \delta_i^p$.
+def pairwise_lp(Q: np.ndarray, pts: np.ndarray, p: float = 1.0, *, rooted: bool = False) -> np.ndarray:
+    r"""Toroidal-``L^p`` pairwise matrix (un-rooted sum by default).
 
-    Rank-equivalent to the ``L^p`` distance (for all $p > 0$), so callers
-    can select top-$k$ or threshold against $r^p$ before taking the $1/p$
-    root only on the surviving entries. Delegates directly to
-    :func:`pairwise_l1` when ``p == 1.0`` so the default path is bit-identical.
+    When ``rooted=False`` (default), returns $\sum_{i=1}^d \delta_i^p$, which is
+    rank-equivalent to the ``L^p`` distance (for all $p > 0$) so callers can
+    select top-$k$ or threshold against $r^p$ before taking the $1/p$ root only
+    on surviving entries. When ``rooted=True``, applies the $1/p$ root.
+    Delegates directly to :func:`pairwise_l1` when ``p == 1.0``.
     """
     p = _validate_p(p)
     if p == 1.0:
@@ -144,6 +145,7 @@ def pairwise_lp(Q: np.ndarray, pts: np.ndarray, p: float = 1.0) -> np.ndarray:
             np.ascontiguousarray(Q, dtype=np.float64),
             np.ascontiguousarray(pts, dtype=np.float64),
             p,
+            bool(rooted),
         )
     m, d = Q.shape
     n = pts.shape[0]
@@ -151,7 +153,8 @@ def pairwise_lp(Q: np.ndarray, pts: np.ndarray, p: float = 1.0) -> np.ndarray:
         diff = np.abs(Q[:, None, :] - pts[None, :, :])
         np.minimum(diff, 1.0 - diff, out=diff)
         np.power(diff, p, out=diff)
-        return diff.sum(-1)
+        acc = diff.sum(-1)
+        return _root(acc, p) if rooted else acc
 
     wall = np.empty((m, n))
 
@@ -174,7 +177,7 @@ def pairwise_lp(Q: np.ndarray, pts: np.ndarray, p: float = 1.0) -> np.ndarray:
         tmp = np.empty((m, n))
         for j in range(1, d):
             acc += fold(j, tmp)
-        return acc
+        return _root(acc, p) if rooted else acc
 
     lanes = [fold(j, np.empty((m, n))) for j in range(8)]
     tmp = np.empty((m, n))
@@ -187,7 +190,7 @@ def pairwise_lp(Q: np.ndarray, pts: np.ndarray, p: float = 1.0) -> np.ndarray:
     while j < d:
         acc += fold(j, tmp)
         j += 1
-    return acc
+    return _root(acc, p) if rooted else acc
 
 
 def _blocks(m: int, n: int, d: int):

@@ -127,6 +127,7 @@ try:
 except importlib.metadata.PackageNotFoundError:  # pragma: no cover
     __version__ = "0.0.0.dev0"
 
+from . import native
 from .base import CSRNeighbours, DistArray, IdArray, Neighbours
 from .metrics import toroidal_separation
 from .wrapper import ToroidalNN, available_backends, tune_thresholds
@@ -138,6 +139,7 @@ __all__ = [
     "Neighbours",
     "ToroidalNN",
     "available_backends",
+    "native",
     "toroidal_separation",
     "tune_thresholds",
 ]

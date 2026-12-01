@@ -315,46 +315,45 @@ class ToroidalNN:
         nn.promote(next_batch)                    # candidates -> static
 
     Args:
-        seed: Seed for hash functions and tuning samples.
-        brute_threshold: Exact search while total points <= this. ``None``
-            (default) picks the measured brute/LSH crossover: 12288 for
-            python, by dimension, mode and $p$ for rust (512 to 65536).
-        num_tables: Tables $L$. ``None`` = tuned (default 16 without hints).
-        resolution: Cells per dimension $B \ge 2$. ``None`` = tuned
-            (default 3).
-        dims_per_table: Sampled dimensions $K$. ``None`` = closed-form
-            bucket load $K = \operatorname{round}(\log_B(n/\text{target}))$.
-        target_bucket_size: Bucket-load target for the $K$ rule. ``None`` =
-            ``max(32, k_hint)``.
+        seed: Seed for hash functions and tuning samples (default ``None``).
+        brute_threshold: Exact search while total points <= this. ``"auto"``
+            (default; ``None`` accepted as alias) picks the measured brute/LSH
+            crossover from ``_CROSSOVER`` (calibrated on Slurm benchmarks and
+            re-measurable via :func:`tune_thresholds`): 12288 for python; for
+            rust, 512–4096 by dimension, mode, and $p$.
+        num_tables: Hash tables $L$. ``"auto"`` (default; ``None`` alias) tunes
+            $L \in [4, 24]$ via the analytical wall-crossing model to reach
+            ``recall``.
+        resolution: Cells per dimension $B \ge 2$. ``"auto"`` (default;
+            ``None`` alias) selects $B \in [2, 8]$ from the data distribution.
+        dims_per_table: Sampled dimensions $K$. ``"auto"`` (default; ``None``
+            alias) uses the closed-form bucket-load rule
+            $K = \operatorname{round}(\log_B(n / \text{target}))$, capped and
+            adjusted when $L$ hits 24.
+        target_bucket_size: Bucket-load target for the $K$ rule. ``"auto"``
+            (default; ``None`` alias) uses ``max(32, k_hint)``.
         probes: Neighbour-cell probes per table per query. ``"auto"`` (default)
-            chooses with $K$ and $L$ when tables are tuned, and is 4 otherwise.
-        query_block_size: Queries per block of the batched join. ``None``
-            (default) is one block per worker, which is what bucket reuse
-            wants: a bucket is loaded once per block and scored against
-            every query in it. Two attempts to raise that reuse further —
-            partitioning the work by bucket, and reordering queries by
-            hash key — were built and both lost to their own overhead, so
-            this sizing is deliberate rather than a placeholder. ``1``
-            selects the per-query path (one deduplicated candidate list
-            per query), which is what small batches want, and is also the
-            independent reference the batched join is validated against.
-            The join serves `query` from 64 queries per call and
-            `query_radius` from 64 queries *per block* at ``d <= 32``; above
-            that width the radius scan stays faster (the join scores a point
-            once per table it shares with the query), and it returns
-            bit-identical results either way.
-        backend: LSH implementation — ``"auto"`` (first installed of rust,
-            python), or an explicit name.
+            selects 0–8 (default 4, 2-wall up to 8 when $L$ caps) jointly with
+            $K$ and $L$ when tables are tuned, and 4 otherwise.
+        query_block_size: Queries per block of the batched join. ``"auto"``
+            (default; ``None`` alias) uses one block per worker thread for
+            bucket reuse. ``1`` selects the per-query path.
+        backend: LSH implementation — ``"auto"`` (default; first installed of
+            ``"rust"``, ``"python"``), or an explicit backend name.
         recall: Target chance in ``(0, 1)`` of finding a query's k-th nearest
-            neighbour, the hardest of its k, used to size the number of tables
-            $L$. ``"auto"`` (default) is 0.96 for L1 and 0.98 for $p < 1$.
-            `expected_recall` reports what the tuned index predicts; it falls
-            short of the target where $L$ reaches its cap of 24.
+            neighbour (the hardest of its k), used to size $L$. ``"auto"``
+            (default) targets 0.96 for $p = 1$ and 0.98 for $p < 1$.
+            :attr:`expected_recall` reports what the tuned index predicts.
         p: Toroidal $L^p$ exponent in ``(0, 1]`` (default ``1.0``, toroidal L1).
         brute_threshold_knn: Mode-specific override for :meth:`query` exact/LSH
-            crossover (takes precedence over ``brute_threshold``).
+            crossover; ``"auto"`` (default; ``None`` alias) defers to
+            ``brute_threshold`` or ``_CROSSOVER``.
         brute_threshold_radius: Mode-specific override for :meth:`query_radius`
-            exact/LSH crossover (takes precedence over ``brute_threshold``).
+            and :meth:`query_radius_csr`; ``"auto"`` (default; ``None`` alias)
+            defers to ``brute_threshold`` or ``_CROSSOVER``.
+        auto_optimize: When ``True`` (default), automatically retunes and
+            compacts on candidate drift ($\ge 0.15\times$ scale), growth
+            ($\ge 1.5\times$), or tombstone ratio ($\ge 0.25$).
     """
 
     def __init__(
@@ -364,21 +363,21 @@ class ToroidalNN:
         num_tables: int | Literal["auto"] | None = "auto",
         resolution: int | Literal["auto"] | None = "auto",
         dims_per_table: int | Literal["auto"] | None = "auto",
-        target_bucket_size: int | None = None,
+        target_bucket_size: int | Literal["auto"] | None = "auto",
         probes: int | Literal["auto"] = "auto",
-        query_block_size: int | None = None,
+        query_block_size: int | Literal["auto"] | None = "auto",
         backend: str = "auto",
         recall: float | str = "auto",
         p: float = 1.0,
-        brute_threshold_knn: int | Literal["auto"] | None = None,
-        brute_threshold_radius: int | Literal["auto"] | None = None,
+        brute_threshold_knn: int | Literal["auto"] | None = "auto",
+        brute_threshold_radius: int | Literal["auto"] | None = "auto",
         auto_optimize: bool = True,
     ):
         resolution_v = _validate_opt_int(resolution, "resolution", 2)
         num_tables_v = _validate_opt_int(num_tables, "num_tables", 1)
         dims_per_table_v = _validate_opt_int(dims_per_table, "dims_per_table", 1)
-        if query_block_size is not None and query_block_size < 1:
-            raise ValueError("query_block_size must be >= 1")
+        target_bucket_size_v = _validate_opt_int(target_bucket_size, "target_bucket_size", 1)
+        query_block_size_v = _validate_opt_int(query_block_size, "query_block_size", 1)
         if probes != "auto" and (isinstance(probes, (str, bool)) or probes < 0):
             raise ValueError(f"probes must be 'auto' or >= 0, got {probes!r}")
         if recall == "auto":
@@ -403,10 +402,10 @@ class ToroidalNN:
         self.num_tables = num_tables_v
         self.resolution = resolution_v
         self.dims_per_table = dims_per_table_v
-        self.target_bucket_size = target_bucket_size
+        self.target_bucket_size = target_bucket_size_v
         self._auto_probes = probes == "auto"
         self.probes = _DEFAULT_PROBES if probes == "auto" else int(probes)
-        self.query_block_size = None if query_block_size is None else int(query_block_size)
+        self.query_block_size = query_block_size_v
         self.backend = backend
         self.backend_name: str | None = None
 
@@ -415,6 +414,7 @@ class ToroidalNN:
         self._alive: np.ndarray | None = None
         self._ext_ids: np.ndarray | None = None
         self._id_to_slot: dict[int, int] | None = None
+        self._ids_monotonic = True
         self._next_id = 0
         self._n_deleted = 0
         self._expected_recall: float | None = None
@@ -459,8 +459,14 @@ class ToroidalNN:
             static_points: ``(n, d)`` or ``(d,)`` anchors; never move. May be
                 empty (shape ``(0, d)``) when ``candidate_points`` is given.
             candidate_points: ``(c, d)`` or ``(d,)`` points that move each epoch.
-            k: The k the workload will query (default ``2 * d``). Drives tuning.
-            radius: Alternative tuning hint: the range-query radius.
+            k: Tuning hint for the k-NN workload (default ``2 * d`` when
+                omitted). If omitted or inaccurate, every returned distance is
+                still exact; only LSH table sizing may be sub-optimal until
+                :meth:`optimize` is called with the actual ``k``.
+            radius: Alternative tuning hint for range queries. When omitted,
+                LSH tunes from ``k`` (or ``2 * d``); if inaccurate for later
+                ``query_radius*`` calls, pass ``exact=True`` or call
+                ``optimize(radius=...)``.
         """
         S = np.atleast_2d(_to_torus(static_points))
         if S.ndim != 2:
@@ -479,6 +485,7 @@ class ToroidalNN:
         self._alive = None
         self._ext_ids = None
         self._id_to_slot = None
+        self._ids_monotonic = True
         self._next_id = self._arena.shape[0]
         self._n_deleted = 0
         self._n_static = S.shape[0]
@@ -551,13 +558,14 @@ class ToroidalNN:
     def update(self, ids_or_coordinates: Any, points: np.ndarray | None = None) -> None:
         """Update point coordinates in place.
 
-        Two call forms:
-        - ``update(ids, points)``: canonical CRUD form; ``ids`` is a single
+        Two stable public call forms:
+        - ``update(ids, points)``: ID-based update; ``ids`` is a single
           ``int`` (with a ``(d,)`` point) or a 1-D sequence of IDs (with an
           ``(m, d)`` array). Raises ``KeyError`` for unknown/deleted IDs and
           ``ValueError`` for duplicate IDs or mismatched lengths.
-        - ``update(coordinates)``: ESS compatibility form replacing the entire
-          candidate tier in place.
+        - ``update(coordinates)``: candidate-tier replacement form (stable
+          public API), replacing the entire candidate tier in place in
+          :attr:`candidate_ids` order.
         """
         self._check_fitted()
         if points is None:
@@ -642,6 +650,7 @@ class ToroidalNN:
             self._arena = np.ascontiguousarray(self._arena[keep])
             self._ext_ids = np.ascontiguousarray(cur_ext[keep])
             self._id_to_slot = {int(eid): i for i, eid in enumerate(self._ext_ids)}
+            self._ids_monotonic = bool(np.all(np.diff(self._ext_ids) > 0)) if self._ext_ids.size > 1 else True
             self._n_static = int(np.count_nonzero(keep < self._n_static))
             self._alive = None
             self._n_deleted = 0
@@ -695,6 +704,54 @@ class ToroidalNN:
             else:
                 self._snapshot_candidates()
 
+    def demote(self, ids: Any) -> None:
+        """Move static-tier points into the candidate tier without refitting or retuning.
+
+        External IDs and coordinates of every point are preserved. Points already
+        in the candidate tier are left in place. In brute mode this is O(n) memory
+        reorder with O(1) index update; in LSH mode it reuses existing tuned
+        parameters ``(B, K, L, probes)`` without re-running tuning.
+
+        Args:
+            ids: A single live ``int`` point ID or a 1-D sequence/array of live IDs.
+
+        Raises:
+            RuntimeError: If the index is empty.
+            TypeError: If ``ids`` contains non-integers or booleans.
+            KeyError: If any ID is unknown or already deleted.
+            ValueError: If ``ids`` contains duplicate IDs.
+        """
+        self._check_fitted()
+        ext_ids, _ = _parse_id_arg(ids)
+        if ext_ids.size == 0:
+            return
+        slots = self._resolve_live_slots(ext_ids)
+        if np.unique(slots).size != slots.size:
+            raise ValueError("duplicate ids in demote()")
+
+        moving = [int(s) for s in slots if int(s) < self._n_static]
+        if not moving:
+            return
+        moving_set = set(moving)
+        n_slots = self._arena.shape[0]
+        stay_static = [s for s in range(self._n_static) if s not in moving_set]
+        existing_cand = list(range(self._n_static, n_slots))
+        perm = np.array(stay_static + existing_cand + moving, dtype=np.int64)
+
+        cur_ext = self._ext_ids if self._ext_ids is not None else np.arange(n_slots, dtype=np.int64)
+        self._arena = np.ascontiguousarray(self._arena[perm])
+        if self._alive is not None:
+            self._alive = np.ascontiguousarray(self._alive[perm])
+        self._ext_ids = np.ascontiguousarray(cur_ext[perm])
+        self._id_to_slot = {int(eid): i for i, eid in enumerate(self._ext_ids)}
+        self._ids_monotonic = bool(np.all(np.diff(self._ext_ids) > 0)) if self._ext_ids.size > 1 else True
+        self._n_static = len(stay_static)
+
+        if self._use_lsh:
+            self._make_lsh()
+        else:
+            self._impl.build(self._arena, self._n_static)
+
     # ------------------------------------------------------------------ #
     # Queries
     # ------------------------------------------------------------------ #
@@ -704,28 +761,30 @@ class ToroidalNN:
         k: int | None = None,
         queries: np.ndarray | None = None,
         exclude_ids: int | IdArray | None = None,
+        exact: bool = False,
     ) -> Neighbours:
         """Batch toroidal-``L^p`` k-NN (``0 < p <= 1``).
 
         With no arguments this is the ESS inner loop: every candidate point
-        queries the whole index (both tiers), excluding itself.
+        queries the whole index (both tiers), **excluding itself by default**.
 
         Args:
             k: Neighbours per query, an integer >= 1 (``int`` or a NumPy
                 integer; a float or bool raises ``TypeError``); defaults
                 to the fit-time hint (2*d).
             queries: Optional ``(m, d)`` explicit queries, or one ``(d,)``
-                query; default is the candidate tier.
+                query; default is the candidate tier (with self excluded).
             exclude_ids: Optional **per-query** point id to skip (not a global
                 blacklist): ``int`` (for 1 query) or ``(m,)`` ids where
                 ``exclude_ids[i]`` is skipped only for query ``i``; ``-1``
                 excludes nothing. Set automatically for the default self-join.
+            exact: Force the exact scan even in LSH mode (default ``False``).
 
         Returns:
-            `Neighbours` of shape ``(m, k)``, sorted by ascending toroidal
-            ``L^p`` distance with equal distances in ascending id order; rows
-            are padded with ``-1`` / ``inf`` only when fewer than ``k`` live
-            points exist.
+            `Neighbours` of shape ``(m, k)``, guaranteed sorted by ascending
+            toroidal ``L^p`` distance with equal-distance ties broken by
+            ascending point id; rows are padded with ``-1`` / ``inf`` only when
+            fewer than ``k`` live points exist.
         """
         self._check_fitted()
         if k is not None and (isinstance(k, bool) or not isinstance(k, (int, np.integer))):
@@ -736,7 +795,7 @@ class ToroidalNN:
         Q, ex = self._resolve_queries(queries, exclude_ids)
         # If deleted tombstones exist, over-fetch so stripping dead slots still fills k
         ask_k = min(self._arena.shape[0], kq + self._n_deleted) if self._n_deleted > 0 else kq
-        if self.is_approximate_knn:
+        if not exact and self.is_approximate_knn:
             if not self._use_lsh:
                 self._build_lsh(self._radius_hint)
             ids, dst = self._impl.query_knn(np.ascontiguousarray(Q), ask_k, ex)
@@ -1042,6 +1101,14 @@ class ToroidalNN:
             ids, dst = out_ids, out_dst
         if self._ext_ids is not None:
             mapped = np.where(ids >= 0, self._ext_ids[np.maximum(ids, 0)], -1)
+            if not self._ids_monotonic:
+                for i in range(m):
+                    valid = mapped[i] >= 0
+                    cnt = int(np.count_nonzero(valid))
+                    if cnt > 1:
+                        order = np.lexsort((mapped[i, :cnt], dst[i, :cnt]))
+                        mapped[i, :cnt] = mapped[i, :cnt][order]
+                        dst[i, :cnt] = dst[i, :cnt][order]
             return Neighbours(mapped, dst)
         return Neighbours(ids, dst)
 
@@ -1063,6 +1130,16 @@ class ToroidalNN:
             indptr = new_indptr
         if self._ext_ids is not None and ids.size:
             ids = self._ext_ids[ids]
+            if not self._ids_monotonic:
+                m = indptr.shape[0] - 1
+                ids = ids.copy()
+                dst = dst.copy()
+                for i in range(m):
+                    s, e = int(indptr[i]), int(indptr[i + 1])
+                    if e - s > 1:
+                        order = np.lexsort((ids[s:e], dst[s:e]))
+                        ids[s:e] = ids[s:e][order]
+                        dst[s:e] = dst[s:e][order]
         return CSRNeighbours(indptr, ids, dst)
 
     def _resolve_queries(self, queries, exclude_ids):
@@ -1150,11 +1227,34 @@ class ToroidalNN:
 
     @property
     def ids(self) -> IdArray:
-        """Live external point IDs."""
+        """Live external point IDs (``static_ids`` followed by ``candidate_ids``)."""
         if self._arena.size == 0:
             return np.empty(0, dtype=np.int64)
         all_ids = self._ext_ids if self._ext_ids is not None else np.arange(self._arena.shape[0], dtype=np.int64)
         return all_ids[self._alive] if self._alive is not None else all_ids.copy()
+
+    @property
+    def static_ids(self) -> IdArray:
+        """Live external point IDs in the static tier, in tier order."""
+        if self._n_static == 0:
+            return np.empty(0, dtype=np.int64)
+        all_ids = (
+            self._ext_ids[: self._n_static] if self._ext_ids is not None else np.arange(self._n_static, dtype=np.int64)
+        )
+        return all_ids[self._alive[: self._n_static]] if self._alive is not None else all_ids.copy()
+
+    @property
+    def candidate_ids(self) -> IdArray:
+        """Live external point IDs in the candidate tier, in :attr:`candidates` order."""
+        n_slots = self._arena.shape[0]
+        if self._n_static >= n_slots:
+            return np.empty(0, dtype=np.int64)
+        all_ids = (
+            self._ext_ids[self._n_static :]
+            if self._ext_ids is not None
+            else np.arange(self._n_static, n_slots, dtype=np.int64)
+        )
+        return all_ids[self._alive[self._n_static :]] if self._alive is not None else all_ids.copy()
 
     @property
     def points(self) -> np.ndarray:
@@ -1190,17 +1290,17 @@ class ToroidalNN:
 
     @property
     def is_approximate(self) -> bool:
-        """True in LSH mode, False while the exact brute path serves."""
+        """True when LSH tables are currently built; False while only the exact brute index is active."""
         return self._use_lsh
 
     @property
     def is_approximate_knn(self) -> bool:
-        """True when :meth:`query` routes through the LSH index (``n_points > threshold('knn')``)."""
+        """True when :meth:`query` (with ``exact=False``) routes through LSH (``n_points > threshold('knn')``)."""
         return self._arena.size > 0 and self.n_points > self._threshold("knn")
 
     @property
     def is_approximate_radius(self) -> bool:
-        """True when :meth:`query_radius` routes through the LSH index (``n_points > threshold('radius')``)."""
+        """True when :meth:`query_radius` / :meth:`query_radius_csr` (with ``exact=False``) route through LSH."""
         return self._arena.size > 0 and self.n_points > self._threshold("radius")
 
     @property

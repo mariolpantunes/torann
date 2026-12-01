@@ -116,29 +116,66 @@ for epoch in range(32):
     nn.update(new)                      # selective refresh
 
 nn.promote(next_batch)                  # candidates freeze into anchors
+nn.demote(nn.static_ids[-4:])           # move anchors back to candidates without refit
 
 nn.query_radius(0.25)                   # range query, one Neighbours per query
 nn.query_radius(0.25, pad=True)         # the same, dense and -1/inf padded
-nn.query_radius_csr(0.25)               # zero-padding CSRNeighbours(indptr, ids, distances)
-nn.query(k=8, queries=Q)                # arbitrary external queries
+csr = nn.query_radius_csr(0.25)         # zero-padding CSRNeighbours(indptr, ids, distances)
+forces = csr.weighted_directions(nn.points, nn.candidates, weights)
+nn.query(k=8, queries=Q, exact=True)    # exact escape available on every query method
+```
+
+### Public Native Kernels (`torann.native`)
+
+Backend-agnostic geometric kernels backed by Rust when available with transparent
+NumPy fallbacks (no need to import `torann.rust` or check availability):
+
+```python
+from torann import native
+
+forces_csr = native.weighted_directions_csr(points, queries, csr.indptr, csr.ids, weights)
+forces_dense = native.weighted_directions(points, queries, ids, weights)
+D = native.pairwise_lp(queries, points, p=0.5, rooted=True)  # exact toroidal L^p (default rooted=True)
 ```
 
 Inputs may be any finite coordinates (reduced mod 1; NaN or inf raises
 `ValueError` and leaves the index unchanged; unknown/deleted IDs raise
 `KeyError`; non-integer IDs raise `TypeError`). Every result row of `query`,
-`query_radius`, and `query_radius_csr` is sorted by **ascending toroidal $L^p$
-distance** ($0 < p \le 1$), ties by ascending ID, on every backend.
-`exclude_ids` is **per-query, not a global blacklist**: `exclude_ids[i]` is
-skipped only for query `i` (`-1` skips nothing), so querying all points with
-`exclude_ids=nn.ids` skips only each point's self-match.
+`query_radius`, and `query_radius_csr` is guaranteed sorted by **ascending
+toroidal $L^p$ distance** ($0 < p \le 1$), ties by ascending external ID, on
+every backend (both brute and LSH), with self excluded by default when
+`queries=None`. `exclude_ids` is **per-query, not a global blacklist**:
+`exclude_ids[i]` is skipped only for query `i` (`-1` skips nothing).
 
-All hyperparameters have defaults (`"auto"` where tuned by heuristic, or a
-tested constant): `p=1.0` (toroidal $L^p$ exponent in `(0, 1]`), `recall="auto"`
-(`0.96` for $p=1$, `0.98` for $p<1$), `auto_optimize=True`, `num_tables="auto"`,
-`resolution="auto"`, `dims_per_table="auto"`, `probes="auto"`,
-`brute_threshold="auto"` (or mode-specific `brute_threshold_knn`,
-`brute_threshold_radius`; calibrate on a workload with `tune_thresholds`), and
-`backend="auto"` (`rust`, then `python`).
+### Parameter Defaults & Tuning Sources
+
+Every `ToroidalNN` parameter has a documented default (`"auto"` where tuned by
+heuristic, with `None` accepted as an alias):
+
+| Parameter | Default | Tuning / Calibration Source |
+|---|---|---|
+| `p` | `1.0` | Toroidal $L^p$ exponent in `(0, 1]` |
+| `recall` | `"auto"` | `0.96` ($p=1$), `0.98` ($p<1$) for the $k$-th neighbour |
+| `num_tables` | `"auto"` | Analytical wall-crossing model ($L \in [4, 24]$) |
+| `resolution` | `"auto"` | Data-driven cell count ($B \in [2, 8]$) |
+| `dims_per_table` | `"auto"` | Bucket-load rule $\operatorname{round}(\log_B(n / \text{target}))$ |
+| `target_bucket_size` | `"auto"` | `max(32, k_hint)` |
+| `probes` | `"auto"` | Joint 1-wall / 2-wall planner (0–8; default 4) |
+| `query_block_size` | `"auto"` | One block per worker thread (batched join reuse) |
+| `brute_threshold` / `*_knn` / `*_radius` | `"auto"` | Measured `_CROSSOVER` table (re-measurable via `tune_thresholds`) |
+| `backend` | `"auto"` | First installed of `"rust"`, `"python"` |
+| `auto_optimize` | `True` | Retunes on drift ($\ge 0.15\times$), growth ($\ge 1.5\times$), or tombstones ($\ge 0.25$) |
+
+### API Stability & Deprecation Policy
+
+The public API is defined by `torann.__all__` (`ToroidalNN`, `Neighbours`,
+`CSRNeighbours`, `IdArray`, `DistArray`, `available_backends`, `native`,
+`toroidal_separation`, `tune_thresholds`) and `torann.native.__all__`
+(`weighted_directions`, `weighted_directions_csr`, `pairwise_lp`). Both
+`ToroidalNN.update(ids, points)` and the single-argument candidate form
+`ToroidalNN.update(coordinates)` are stable public APIs. Any future breaking
+change or removal of a public symbol will emit a `DeprecationWarning` for at
+least one minor release before removal.
 
 ## How it works
 
