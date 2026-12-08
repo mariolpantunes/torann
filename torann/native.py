@@ -12,7 +12,13 @@ import numpy as np
 
 from . import brute, rust
 
-__all__ = ["pairwise_lp", "weighted_directions", "weighted_directions_csr"]
+__all__ = [
+    "min_lp_distance",
+    "pairwise_lp",
+    "weighted_directions",
+    "weighted_directions_all",
+    "weighted_directions_csr",
+]
 
 
 def _weighted_directions_numpy(
@@ -38,6 +44,31 @@ def _weighted_directions_numpy(
     for t in range(nw):
         ww = np.where(valid, weights[t], 0.0)
         np.sum(dirs * ww[..., None], axis=1, out=out[t])
+    return out
+
+
+def _weighted_directions_all_numpy(
+    points: np.ndarray,
+    queries: np.ndarray,
+    weights: np.ndarray,
+) -> np.ndarray:
+    """Pure-NumPy fallback for dense all-pairs weighted toroidal-L1 unit directions."""
+    n, d = points.shape
+    m = queries.shape[0]
+    nw = weights.shape[0]
+    if nw == 0 or m == 0 or d == 0 or n == 0:
+        return np.zeros((nw, m, d), dtype=np.float64)
+    out = np.empty((nw, m, d), dtype=np.float64)
+    step = max(1, (1 << 20) // max(1, n * d))
+    for lo in range(0, m, step):
+        hi = min(lo + step, m)
+        disp = queries[lo:hi, None, :] - points[None, :, :]
+        disp -= np.round(disp)
+        grad = np.sign(disp)
+        norms = np.abs(grad).sum(axis=2, keepdims=True)
+        dirs = grad / np.maximum(norms, 1e-9)
+        for t in range(nw):
+            np.sum(dirs * weights[t, lo:hi, :, None], axis=1, out=out[t, lo:hi])
     return out
 
 
@@ -122,6 +153,48 @@ def weighted_directions(
         res = rust.weighted_directions(pts, qs, idv, wv)
     else:
         res = _weighted_directions_numpy(pts, qs, idv, wv)
+    return res[0] if squeeze else res
+
+
+def weighted_directions_all(
+    points: np.ndarray,
+    queries: np.ndarray,
+    weights: np.ndarray,
+) -> np.ndarray:
+    """Weighted sum of toroidal-L1 unit directions over all ``(m, n)`` pairs.
+
+    Sequential contiguous scan over ``points[0..n]`` with no ``ids`` matrix or
+    gather indirection. Bit-identical to
+    ``weighted_directions(points, queries, np.tile(np.arange(n, dtype=np.int64), (m, 1)), weights)``.
+
+    Args:
+        points: ``(n, d)`` float64 source point coordinates.
+        queries: ``(m, d)`` float64 query coordinates.
+        weights: ``(w, m, n)`` or ``(m, n)`` float64 weights.
+
+    Returns:
+        ``(w, m, d)`` float64 when ``weights`` is 3-D, or ``(m, d)`` when
+        ``weights`` is 2-D.
+    """
+    pts = np.ascontiguousarray(points, dtype=np.float64)
+    qs = np.ascontiguousarray(queries, dtype=np.float64)
+    wv = np.ascontiguousarray(weights, dtype=np.float64)
+    if pts.ndim != 2 or qs.ndim != 2:
+        raise ValueError("points and queries must be 2-D arrays")
+    squeeze = wv.ndim == 2
+    if squeeze:
+        wv = wv[None, :, :]
+    elif wv.ndim != 3:
+        raise ValueError("weights must be (w, m, n) or (m, n)")
+    if qs.shape[1] != pts.shape[1]:
+        raise ValueError("points and queries must have the same number of columns")
+    if wv.shape[1] != qs.shape[0] or wv.shape[2] != pts.shape[0]:
+        raise ValueError("weights must match (queries, points) shape (m, n)")
+
+    if rust.weighted_directions_all is not None:
+        res = rust.weighted_directions_all(pts, qs, wv)
+    else:
+        res = _weighted_directions_all_numpy(pts, qs, wv)
     return res[0] if squeeze else res
 
 
@@ -210,3 +283,51 @@ def pairwise_lp(
     if rust.pairwise_lp is not None:
         return rust.pairwise_lp(qs, pts, p_val, bool(rooted))
     return brute.pairwise_lp(qs, pts, p=p_val, rooted=bool(rooted))
+
+
+def min_lp_distance(
+    queries: np.ndarray,
+    points: np.ndarray,
+    p: float = 1.0,
+    rooted: bool = True,
+) -> np.ndarray:
+    r"""Nearest-point toroidal ``L^p`` distance for each query without ``O(m * n)`` allocation.
+
+    Computes ``d_min[i] = min_j d_p(queries[i], points[j])`` in a single fused
+    pass, keeping only the running scalar minimum per query row. Matches
+    ``pairwise_lp(queries, points, p=p, rooted=rooted).min(axis=1)`` to machine
+    precision when ``points`` is non-empty; returns ``inf`` for each query when
+    ``points`` is empty.
+
+    Args:
+        queries: ``(m, d)`` float64 query coordinates in ``[0, 1)``.
+        points: ``(n, d)`` float64 source point coordinates in ``[0, 1)``.
+        p: Finite positive exponent (default ``1.0``).
+        rooted: When ``True`` (default), returns the true toroidal ``L^p``
+            distance $(\sum_k \delta_k^p)^{1/p}$. When ``False``, returns the
+            rank-equivalent un-rooted sum $\sum_k \delta_k^p$.
+
+    Returns:
+        ``(m,)`` float64 minimum distances.
+    """
+    p_val = brute._validate_p(p)
+    qs = np.ascontiguousarray(queries, dtype=np.float64)
+    pts = np.ascontiguousarray(points, dtype=np.float64)
+    if qs.ndim != 2 or pts.ndim != 2:
+        raise ValueError("queries and points must be 2-D arrays")
+    if qs.shape[1] != pts.shape[1]:
+        raise ValueError(f"points must have {qs.shape[1]} dimensions, got {pts.shape[1]}")
+    m = qs.shape[0]
+    n = pts.shape[0]
+    if m == 0:
+        return np.empty(0, dtype=np.float64)
+    if n == 0:
+        return np.full(m, np.inf, dtype=np.float64)
+    if rust.min_lp_distance is not None:
+        return rust.min_lp_distance(qs, pts, p_val, bool(rooted))
+    out = np.empty(m, dtype=np.float64)
+    step = max(1, (1 << 20) // max(1, n))
+    for lo in range(0, m, step):
+        hi = min(lo + step, m)
+        out[lo:hi] = brute.pairwise_lp(qs[lo:hi], pts, p=p_val, rooted=bool(rooted)).min(axis=1)
+    return out

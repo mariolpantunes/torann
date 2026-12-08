@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import unittest
+from contextlib import nullcontext
 from unittest.mock import patch
 
 import numpy as np
@@ -51,7 +52,13 @@ class TestNativeNamespace(unittest.TestCase):
 
     def test_public_exports_and_all(self):
         self.assertIn("native", torann.__all__)
-        for name in ("weighted_directions", "weighted_directions_csr", "pairwise_lp"):
+        for name in (
+            "weighted_directions",
+            "weighted_directions_all",
+            "weighted_directions_csr",
+            "pairwise_lp",
+            "min_lp_distance",
+        ):
             self.assertIn(name, native.__all__)
             self.assertTrue(callable(getattr(native, name)))
 
@@ -215,6 +222,128 @@ class TestNativeNamespace(unittest.TestCase):
             native.pairwise_lp(np.zeros(3), pts)
         with self.assertRaises(ValueError):
             native.pairwise_lp(q, np.zeros((4, 5)))
+
+        # Malformed shapes for weighted_directions_all
+        w_all = np.ones((1, 2, 4))
+        for bad in (
+            (np.zeros(3), q, w_all),
+            (pts, np.zeros(3), w_all),
+            (pts, np.zeros((2, 4)), w_all),
+            (pts, q, np.ones(4)),
+            (pts, q, np.ones((1, 3, 4))),
+            (pts, q, np.ones((1, 2, 5))),
+        ):
+            with self.assertRaises(ValueError):
+                native.weighted_directions_all(*bad)
+
+        # Malformed shapes / p for min_lp_distance
+        with self.assertRaises(ValueError):
+            native.min_lp_distance(np.zeros(3), pts)
+        with self.assertRaises(ValueError):
+            native.min_lp_distance(q, np.zeros((4, 5)))
+        for bad_p in (0.0, -1.0, float("nan"), float("inf")):
+            with self.assertRaises(ValueError):
+                native.min_lp_distance(q, pts, p=bad_p)
+
+    def test_weighted_directions_all_matches_dense_rust_and_fallback(self):
+        rng = np.random.default_rng(321)
+        for n, m, d, nw in (
+            (10, 1, 8, 1),
+            (60, 30, 200, 1),
+            (120, 40, 16, 2),
+            (50, 15, 3, 2),
+        ):
+            pts = np.ascontiguousarray(rng.random((n, d)))
+            q = np.ascontiguousarray(rng.random((m, d)))
+            w = rng.standard_normal((nw, m, n))
+            # Include exact zero-weight pairs to exercise skip path
+            w[:, 0, 0] = 0.0
+            ids = np.tile(np.arange(n, dtype=np.int64), (m, 1))
+            expected_dense = native.weighted_directions(pts, q, ids, w)
+            expected_ref = _dense_ref_directions(pts, q, ids, w)
+
+            # 3-D weights -> (nw, m, d), bit-identical to weighted_directions
+            got = native.weighted_directions_all(pts, q, w)
+            self.assertEqual(got.shape, (nw, m, d))
+            np.testing.assert_array_equal(got, expected_dense)
+            np.testing.assert_allclose(got, expected_ref, atol=1e-12)
+
+            # 2-D weights -> (m, d)
+            got_2d = native.weighted_directions_all(pts, q, w[0])
+            self.assertEqual(got_2d.shape, (m, d))
+            np.testing.assert_array_equal(got_2d, expected_dense[0])
+
+            # Pure-NumPy fallback parity
+            with patch.object(rust, "weighted_directions_all", None):
+                got_py = native.weighted_directions_all(pts, q, w)
+                np.testing.assert_allclose(got_py, expected_ref, atol=1e-12)
+                got_py_2d = native.weighted_directions_all(pts, q, w[0])
+                np.testing.assert_allclose(got_py_2d, expected_ref[0], atol=1e-12)
+
+    def test_weighted_directions_all_edge_cases(self):
+        # Coincident points give zero vector
+        pts = np.array([[0.3, 0.4], [0.7, 0.8]])
+        w_diag = np.array([[2.5, 0.0], [0.0, 2.5]])
+        out = native.weighted_directions_all(pts, pts.copy(), w_diag)
+        np.testing.assert_array_equal(out, 0.0)
+
+        # Half-to-even wrap tie-breaking matches dense kernel bit-identically
+        pts_tie = np.array([[0.25], [0.75]])
+        q_tie = np.array([[0.75]])
+        w_tie = np.ones((1, 2))
+        got_all = native.weighted_directions_all(pts_tie, q_tie, w_tie)
+        got_dense = native.weighted_directions(pts_tie, q_tie, np.array([[0, 1]], dtype=np.int64), w_tie)
+        np.testing.assert_array_equal(got_all, got_dense)
+
+        # Empty shapes (both Rust and NumPy fallback)
+        for empty_pts, empty_q, empty_w, expected_shape in (
+            (np.empty((0, 3)), np.zeros((2, 3)), np.empty((2, 0)), (2, 3)),
+            (np.zeros((2, 3)), np.empty((0, 3)), np.empty((0, 2)), (0, 3)),
+            (np.zeros((2, 0)), np.zeros((3, 0)), np.ones((3, 2)), (3, 0)),
+            (np.zeros((2, 3)), np.zeros((3, 3)), np.empty((0, 3, 2)), (0, 3, 3)),
+        ):
+            out_r = native.weighted_directions_all(empty_pts, empty_q, empty_w)
+            self.assertEqual(out_r.shape, expected_shape)
+            np.testing.assert_array_equal(out_r, 0.0)
+            with patch.object(rust, "weighted_directions_all", None):
+                out_p = native.weighted_directions_all(empty_pts, empty_q, empty_w)
+                self.assertEqual(out_p.shape, expected_shape)
+                np.testing.assert_array_equal(out_p, 0.0)
+
+    def test_min_lp_distance_matches_pairwise_rust_and_fallback(self):
+        rng = np.random.default_rng(77)
+        for m, n, d in ((1, 10, 4), (15, 25, 10), (80, 120, 32)):
+            q = np.ascontiguousarray(rng.random((m, d)))
+            pts = np.ascontiguousarray(rng.random((n, d)))
+            for p in (0.25, 0.5, 0.75, 1.0, 2.0):
+                for rooted in (True, False):
+                    expected = native.pairwise_lp(q, pts, p=p, rooted=rooted).min(axis=1)
+                    got = native.min_lp_distance(q, pts, p=p, rooted=rooted)
+                    self.assertEqual(got.shape, (m,))
+                    np.testing.assert_allclose(got, expected, rtol=1e-13, atol=1e-13)
+                    with patch.object(rust, "min_lp_distance", None):
+                        got_py = native.min_lp_distance(q, pts, p=p, rooted=rooted)
+                        self.assertEqual(got_py.shape, (m,))
+                        np.testing.assert_allclose(got_py, expected, rtol=1e-12, atol=1e-12)
+
+    def test_min_lp_distance_edge_cases(self):
+        # Seam wrap-around and coincident point
+        pts = np.array([[0.99, 0.5], [0.5, 0.5]])
+        q = np.array([[0.01, 0.5], [0.5, 0.5]])
+        got = native.min_lp_distance(q, pts, p=1.0, rooted=True)
+        np.testing.assert_allclose(got, [0.02, 0.0], atol=1e-12)
+
+        # Empty queries -> (0,); empty sources -> inf
+        for patch_ctx in (
+            nullcontext(),
+            patch.object(rust, "min_lp_distance", None),
+        ):
+            with patch_ctx:
+                out_empty_q = native.min_lp_distance(np.empty((0, 3)), np.zeros((4, 3)))
+                self.assertEqual(out_empty_q.shape, (0,))
+                out_empty_pts = native.min_lp_distance(np.zeros((3, 3)), np.empty((0, 3)))
+                self.assertEqual(out_empty_pts.shape, (3,))
+                np.testing.assert_array_equal(out_empty_pts, np.inf)
 
 
 class TestAPIHardening(unittest.TestCase):

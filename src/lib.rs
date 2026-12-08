@@ -4106,6 +4106,205 @@ fn pairwise_lp<'py>(
     PyArray1::from_vec(py, out).reshape([m, n])
 }
 
+/// Compute weighted toroidal L1 unit directions for one query against all `n` sources.
+#[allow(clippy::too_many_arguments)]
+#[inline]
+fn accumulate_all_row(
+    pts: &[f64],
+    q: &[f64],
+    wv: &[f64],
+    m: usize,
+    n: usize,
+    d: usize,
+    nw: usize,
+    i: usize,
+    sign: &mut [f64],
+    acc: &mut [f64],
+) {
+    let row_base = i * n;
+    for j in 0..n {
+        let base = row_base + j;
+        if (0..nw).all(|t| wv[t * m * n + base] == 0.0) {
+            continue;
+        }
+        let p = &pts[j * d..(j + 1) * d];
+        let mut nnz = 0.0f64;
+        for l in 0..d {
+            let t = q[l].algebraic_sub(p[l]);
+            let t = t.algebraic_sub(t.round_ties_even());
+            sign[l] = if t > 0.0 {
+                1.0
+            } else if t < 0.0 {
+                -1.0
+            } else {
+                0.0
+            };
+            nnz += sign[l].abs();
+        }
+        let inv = 1.0f64.algebraic_div(if nnz > 1e-9 { nnz } else { 1e-9 });
+        for t in 0..nw {
+            let coef = wv[t * m * n + base].algebraic_mul(inv);
+            if coef == 0.0 {
+                continue;
+            }
+            let row = &mut acc[t * d..(t + 1) * d];
+            for l in 0..d {
+                row[l] = row[l].algebraic_add(coef.algebraic_mul(sign[l]));
+            }
+        }
+    }
+}
+
+/// Dense all-pairs weighted toroidal-L1 unit directions without an `ids` matrix.
+///
+/// Sequential contiguous scan over `points[0..n]` for every query in `queries`,
+/// avoiding `ids` allocation and random gather indirection. Bit-identical to
+/// `weighted_directions(points, queries, tile(arange(n), (m, 1)), weights)`.
+/// Returns `(w, m, d)` float64.
+#[pyfunction]
+#[pyo3(signature = (points, queries, weights))]
+fn weighted_directions_all<'py>(
+    py: Python<'py>,
+    points: PyReadonlyArray2<'py, f64>,
+    queries: PyReadonlyArray2<'py, f64>,
+    weights: PyReadonlyArray3<'py, f64>,
+) -> PyResult<Bound<'py, PyArray3<f64>>> {
+    let (n, d) = (points.shape()[0], points.shape()[1]);
+    let m = queries.shape()[0];
+    if queries.shape()[1] != d {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "points and queries must have the same number of columns",
+        ));
+    }
+    let nw = weights.shape()[0];
+    if weights.shape()[1] != m || weights.shape()[2] != n {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "weights must be (w, m, n) matching (queries, points)",
+        ));
+    }
+    if nw == 0 || m == 0 || d == 0 || n == 0 {
+        return vec![0.0f64; nw * m * d]
+            .into_pyarray(py)
+            .reshape([nw, m, d]);
+    }
+    let pts = points.as_slice()?;
+    let qs = queries.as_slice()?;
+    let wv = weights.as_slice()?;
+
+    let work = m.saturating_mul(n).saturating_mul(d);
+    if work < CSR_DIR_PAR_MIN_WORK || m == 1 {
+        let mut out = vec![0.0f64; nw * m * d];
+        py.detach(|| {
+            let mut sign = vec![0.0f64; d];
+            let mut acc = vec![0.0f64; nw * d];
+            for i in 0..m {
+                acc.fill(0.0);
+                let q = &qs[i * d..(i + 1) * d];
+                accumulate_all_row(pts, q, wv, m, n, d, nw, i, &mut sign, &mut acc);
+                for t in 0..nw {
+                    out[(t * m + i) * d..(t * m + i + 1) * d]
+                        .copy_from_slice(&acc[t * d..(t + 1) * d]);
+                }
+            }
+        });
+        return out.into_pyarray(py).reshape([nw, m, d]);
+    }
+
+    let out: Vec<f64> = py.detach(|| {
+        (0..m)
+            .into_par_iter()
+            .map_init(
+                || vec![0.0f64; d],
+                |sign: &mut Vec<f64>, i| {
+                    let mut acc = vec![0.0f64; nw * d];
+                    let q = &qs[i * d..(i + 1) * d];
+                    accumulate_all_row(pts, q, wv, m, n, d, nw, i, sign, &mut acc);
+                    acc
+                },
+            )
+            .flatten()
+            .collect()
+    });
+
+    if nw == 1 {
+        return out.into_pyarray(py).reshape([1, m, d]);
+    }
+    let mut swapped = vec![0.0f64; nw * m * d];
+    for i in 0..m {
+        for t in 0..nw {
+            swapped[(t * m + i) * d..(t * m + i + 1) * d]
+                .copy_from_slice(&out[(i * nw + t) * d..(i * nw + t + 1) * d]);
+        }
+    }
+    swapped.into_pyarray(py).reshape([nw, m, d])
+}
+
+/// Fused nearest-point toroidal `L^p` distance per query row, avoiding `O(m * n)` allocation.
+///
+/// Matches `pairwise_lp(queries, points, p=p, rooted=rooted).min(axis=1)` to
+/// machine precision for non-empty `points`. Returns `inf` per query when
+/// `points` is empty.
+#[pyfunction]
+#[pyo3(signature = (queries, points, p=1.0, rooted=true))]
+fn min_lp_distance<'py>(
+    py: Python<'py>,
+    queries: PyReadonlyArray2<'py, f64>,
+    points: PyReadonlyArray2<'py, f64>,
+    p: f64,
+    rooted: bool,
+) -> PyResult<Bound<'py, PyArray1<f64>>> {
+    if !p.is_finite() || p <= 0.0 {
+        return Err(pyo3::exceptions::PyValueError::new_err(
+            "p must be a finite positive float",
+        ));
+    }
+    let (q_shape, p_shape) = (queries.shape(), points.shape());
+    let (m, d) = (q_shape[0], q_shape[1]);
+    let n = p_shape[0];
+    if p_shape[1] != d {
+        return Err(pyo3::exceptions::PyValueError::new_err(format!(
+            "points must have {d} dimensions, got {}",
+            p_shape[1]
+        )));
+    }
+    if m == 0 {
+        return Ok(PyArray1::from_vec(py, Vec::new()));
+    }
+    if n == 0 {
+        return Ok(PyArray1::from_vec(py, vec![f64::INFINITY; m]));
+    }
+    let qs = queries.as_slice()?;
+    let pts = points.as_slice()?;
+    let mut out = vec![f64::INFINITY; m];
+    let inv_p = 1.0 / p;
+    let work = m.saturating_mul(n).saturating_mul(d);
+    py.detach(|| {
+        let compute_row = |(qi, cell): (usize, &mut f64)| {
+            let q = &qs[qi * d..(qi + 1) * d];
+            let mut best = f64::INFINITY;
+            for j in 0..n {
+                let s = lp_64_dyn(q, &pts[j * d..(j + 1) * d], d, p);
+                if s < best {
+                    best = s;
+                }
+            }
+            *cell = if !rooted || p == 1.0 {
+                best
+            } else if p == 0.5 {
+                best * best
+            } else {
+                best.powf(inv_p)
+            };
+        };
+        if work < CSR_DIR_PAR_MIN_WORK || m == 1 {
+            out.iter_mut().enumerate().for_each(compute_row);
+        } else {
+            out.par_iter_mut().enumerate().for_each(compute_row);
+        }
+    });
+    Ok(PyArray1::from_vec(py, out))
+}
+
 #[pymodule]
 #[pyo3(name = "_native")]
 fn torann_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -4115,7 +4314,9 @@ fn torann_native(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(brute_knn, m)?)?;
     m.add_function(wrap_pyfunction!(brute_radius, m)?)?;
     m.add_function(wrap_pyfunction!(pairwise_lp, m)?)?;
+    m.add_function(wrap_pyfunction!(min_lp_distance, m)?)?;
     m.add_function(wrap_pyfunction!(weighted_directions, m)?)?;
+    m.add_function(wrap_pyfunction!(weighted_directions_all, m)?)?;
     m.add_function(wrap_pyfunction!(weighted_directions_csr, m)?)?;
     Ok(())
 }

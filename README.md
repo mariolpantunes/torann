@@ -135,7 +135,9 @@ from torann import native
 
 forces_csr = native.weighted_directions_csr(points, queries, csr.indptr, csr.ids, weights)
 forces_dense = native.weighted_directions(points, queries, ids, weights)
+forces_all = native.weighted_directions_all(points, queries, all_weights)  # dense all-pairs, no ids matrix
 D = native.pairwise_lp(queries, points, p=0.5, rooted=True)  # exact toroidal L^p (default rooted=True)
+d_min = native.min_lp_distance(queries, points, p=0.5, rooted=True)  # fused row-wise min, O(Q) memory
 ```
 
 Inputs may be any finite coordinates (reduced mod 1; NaN or inf raises
@@ -171,7 +173,8 @@ heuristic, with `None` accepted as an alias):
 The public API is defined by `torann.__all__` (`ToroidalNN`, `Neighbours`,
 `CSRNeighbours`, `IdArray`, `DistArray`, `available_backends`, `native`,
 `toroidal_separation`, `tune_thresholds`) and `torann.native.__all__`
-(`weighted_directions`, `weighted_directions_csr`, `pairwise_lp`). Both
+(`weighted_directions`, `weighted_directions_all`, `weighted_directions_csr`,
+`pairwise_lp`, `min_lp_distance`). Both
 `ToroidalNN.update(ids, points)` and the single-argument candidate form
 `ToroidalNN.update(coordinates)` are stable public APIs. Any future breaking
 change or removal of a public symbol will emit a `DeprecationWarning` for at
